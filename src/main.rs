@@ -483,8 +483,17 @@ async fn submit_catalog(
     let outcome = {
         let app = Arc::clone(&app);
         tokio::task::spawn_blocking(move || {
-            let (report, _) = run(&app.fetcher, &input);
-            let record = record_from(&report, &input);
+            let (report, document) = run(&app.fetcher, &input);
+            let mut record = record_from(&report, &input);
+            // Adding a catalog again keeps its Directory copy while the
+            // document is the one imported earlier. A changed document drops
+            // the CID, so the crawler imports it again on its next pass.
+            if let Some((cid, digest)) =
+                index::unchanged_import(app.index.imported(&input), document.as_deref())
+            {
+                record.cid = Some(cid);
+                record.imported_digest = Some(digest);
+            }
             if !report.found {
                 return Ok(Submitted {
                     added: false,
@@ -547,12 +556,18 @@ fn crawl(app: &App) {
                     (report, document) = run(&app.fetcher, &input);
                 }
                 let mut record = record_from(&report, &input);
-                // Keep a CID from an earlier import when this pass does not
-                // produce a new one.
-                record.cid = app.index.cid(&input);
+                // Keep a CID from an earlier import, and the digest of that
+                // document, when this pass does not produce a new one.
+                if let Some((cid, digest)) = app.index.imported(&input) {
+                    record.cid = Some(cid);
+                    record.imported_digest = digest;
+                }
                 if let (Some(bin), Some(bytes)) = (&dirctl, document) {
                     match import::import_document(bin, app.index.catalog_file(&input), &bytes) {
-                        Ok(cid) => record.cid = Some(cid),
+                        Ok(cid) => {
+                            record.cid = Some(cid);
+                            record.imported_digest = Some(index::document_digest(&bytes));
+                        }
                         Err(error) => eprintln!("warning: skipping import of {input}: {error}"),
                     }
                 }
