@@ -247,7 +247,44 @@ async fn serve(app: Arc<App>) {
         .await
         .unwrap_or_else(|e| panic!("cannot listen on {bind}: {e}"));
     println!("AI Catalog Explorer on http://{bind}");
-    axum::serve(listener, router).await.unwrap();
+    axum::serve(listener, router)
+        .with_graceful_shutdown(shutdown_signal())
+        .await
+        .unwrap();
+}
+
+/// Resolves on SIGINT or SIGTERM, so a stop does not wait for the kill.
+///
+/// As PID 1 in a container the process gets no default action for SIGTERM:
+/// without a handler the signal is ignored. Requests in progress finish first.
+/// The index is saved by rename, so stopping between saves loses nothing.
+async fn shutdown_signal() {
+    let interrupt = async {
+        if let Err(error) = tokio::signal::ctrl_c().await {
+            eprintln!("warning: cannot listen for SIGINT: {error}");
+            std::future::pending::<()>().await;
+        }
+    };
+    #[cfg(unix)]
+    let terminate = async {
+        use tokio::signal::unix::{SignalKind, signal};
+        match signal(SignalKind::terminate()) {
+            Ok(mut terminate) => {
+                terminate.recv().await;
+            }
+            Err(error) => {
+                eprintln!("warning: cannot listen for SIGTERM: {error}");
+                std::future::pending::<()>().await;
+            }
+        }
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+    tokio::select! {
+        () = interrupt => {}
+        () = terminate => {}
+    }
+    println!("Shutting down");
 }
 
 async fn security_headers(request: Request, next: Next) -> Response {
