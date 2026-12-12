@@ -960,6 +960,23 @@ fn hints(catalog: &AiCatalog, url: Option<&str>, media_type: Option<&str>) -> Ve
             names.join(", ")
         ));
     }
+    let carriers: Vec<_> = catalog
+        .entries
+        .iter()
+        .filter(|e| !e.extra_fields.is_empty())
+        .collect();
+    if !carriers.is_empty() {
+        let names: std::collections::BTreeSet<&str> = carriers
+            .iter()
+            .flat_map(|e| e.extra_fields.keys().map(String::as_str))
+            .collect();
+        hints.push(format!(
+            "{} of {} entries carry members the specification does not define: {}. Consumers ignore them.",
+            carriers.len(),
+            catalog.entries.len(),
+            names.into_iter().collect::<Vec<_>>().join(", ")
+        ));
+    }
     if let Some(url) = url {
         hints.extend(trust_hints(catalog, url, media_type));
     }
@@ -1074,6 +1091,23 @@ mod tests {
                 Some("application/ai-catalog+json")
             )
             .is_empty()
+        );
+    }
+
+    #[test]
+    fn undefined_members_on_entries_are_named_and_counted() {
+        let catalog = parsed(
+            r#"{"specVersion":"1.0","host":{"displayName":"Dir"},"entries":[
+                {"identifier":"a","type":"application/mcp-server-card+json","url":"https://dir.example/a","trustManifest":{}},
+                {"identifier":"b","type":"application/mcp-server-card+json","url":"https://dir.example/b","trustManifest":{},"cid":"x"},
+                {"identifier":"c","type":"application/mcp-server-card+json","url":"https://dir.example/c","extensions":{"org.example":{}}}]}"#,
+        );
+
+        assert_eq!(
+            hints(&catalog, None, None),
+            [
+                "2 of 3 entries carry members the specification does not define: cid, trustManifest. Consumers ignore them."
+            ]
         );
     }
 
