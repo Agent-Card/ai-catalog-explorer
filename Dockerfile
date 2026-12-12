@@ -37,7 +37,7 @@ COPY src ./src
 COPY static ./static
 COPY data ./data
 
-RUN --mount=type=cache,id=cargo-registry,target=/usr/local/cargo/registry \
+RUN --mount=type=cache,id=cargo-registry-$TARGETARCH,target=/usr/local/cargo/registry \
     --mount=type=cache,id=target-$TARGETARCH,target=/src/target \
     set -eux; \
     case "$TARGETARCH" in \
