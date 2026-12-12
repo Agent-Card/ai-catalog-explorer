@@ -26,6 +26,8 @@ pub struct Inspection {
     pub items: Vec<Item>,
     /// MCP servers the card says can be reached over the network, for testing in the MCP Inspector.
     pub remotes: Vec<Remote>,
+    /// A2A interfaces the card names that the A2A Inspector can connect to without the card.
+    pub interfaces: Vec<Interface>,
     pub preview: String,
     pub truncated: bool,
     pub error: Option<String>,
@@ -48,6 +50,15 @@ pub struct Remote {
     pub url: String,
     /// The transport name the MCP Inspector expects: `http` or `sse`.
     pub transport: &'static str,
+}
+
+#[derive(Serialize)]
+pub struct Interface {
+    pub url: String,
+    /// The A2A Inspector's `--transport`: `jsonrpc`, `rest` or `grpc`.
+    pub transport: &'static str,
+    /// The A2A Inspector's `--a2a-version`: `1.0` or `0.3`.
+    pub version: &'static str,
 }
 
 #[derive(Serialize)]
@@ -249,6 +260,59 @@ fn a2a(inspection: &mut Inspection, card: &Value) {
     field(inspection, "Protocol", text(card, "protocolVersion"));
     field(inspection, "Endpoint", text(card, "url"));
     field(inspection, "Transport", text(card, "preferredTransport"));
+    // A2A 1.0 names each interface; 0.3 has one `url` with its transport.
+    let declared = card.get("supportedInterfaces").and_then(Value::as_array);
+    for interface in declared.into_iter().flatten().take(MAX_ITEMS) {
+        let about: Vec<String> = [
+            text(interface, "protocolBinding"),
+            text(interface, "protocolVersion"),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        field(
+            inspection,
+            "Interface",
+            text(interface, "url").map(|url| match about.is_empty() {
+                true => url,
+                false => format!("{url} ({})", about.join(", ")),
+            }),
+        );
+    }
+    let interfaces = match declared {
+        Some(declared) => declared
+            .iter()
+            .map(|i| {
+                let binding = text(i, "protocolBinding");
+                (text(i, "url"), binding, text(i, "protocolVersion"))
+            })
+            .collect(),
+        None => vec![(
+            text(card, "url"),
+            text(card, "preferredTransport").or(Some("JSONRPC".into())),
+            text(card, "protocolVersion").or(Some("0.3".into())),
+        )],
+    };
+    inspection.interfaces = interfaces
+        .into_iter()
+        .filter_map(|(url, binding, version)| {
+            Some(Interface {
+                url: url.filter(|url| url.starts_with("https://"))?,
+                transport: match binding?.to_ascii_uppercase().as_str() {
+                    "JSONRPC" => "jsonrpc",
+                    "HTTP+JSON" => "rest",
+                    "GRPC" => "grpc",
+                    _ => return None,
+                },
+                version: match version?.as_str() {
+                    v if v == "1" || v.starts_with("1.") => "1.0",
+                    v if v == "0.3" || v.starts_with("0.3.") => "0.3",
+                    _ => return None,
+                },
+            })
+        })
+        .take(MAX_ITEMS)
+        .collect();
     field(inspection, "Capabilities", enabled(card, "capabilities"));
     field(
         inspection,
@@ -471,5 +535,66 @@ mod tests {
         assert_eq!(value("Capabilities"), Some("streaming"));
         assert_eq!(value("Authentication"), Some("none declared"));
         assert_eq!(inspection.items[0].title, "Refund");
+    }
+
+    #[test]
+    fn a2a_1_0_interfaces_are_listed_and_testable() {
+        let card = serde_json::json!({
+            "name": "Supplier",
+            "supportedInterfaces": [
+                {"url": "https://agents.example.com/a2a", "protocolBinding": "JSONRPC", "protocolVersion": "1.0"},
+                {"url": "slim://example/supplier", "protocolBinding": "SLIMRPC", "protocolVersion": "1.0"},
+                {"url": "https://agents.example.com/rest", "protocolBinding": "HTTP+JSON", "protocolVersion": "0.3"},
+            ],
+        });
+        let mut inspection = Inspection::default();
+
+        a2a(&mut inspection, &card);
+
+        let interfaces: Vec<&str> = inspection
+            .fields
+            .iter()
+            .filter(|f| f.label == "Interface")
+            .map(|f| f.value.as_str())
+            .collect();
+        assert_eq!(
+            interfaces,
+            [
+                "https://agents.example.com/a2a (JSONRPC, 1.0)",
+                "slim://example/supplier (SLIMRPC, 1.0)",
+                "https://agents.example.com/rest (HTTP+JSON, 0.3)",
+            ]
+        );
+        let testable: Vec<_> = inspection
+            .interfaces
+            .iter()
+            .map(|i| (i.url.as_str(), i.transport, i.version))
+            .collect();
+        assert_eq!(
+            testable,
+            [
+                ("https://agents.example.com/a2a", "jsonrpc", "1.0"),
+                ("https://agents.example.com/rest", "rest", "0.3"),
+            ]
+        );
+    }
+
+    #[test]
+    fn an_a2a_0_3_card_is_tested_at_its_url() {
+        let card = serde_json::json!({
+            "name": "Billing",
+            "url": "https://billing.example.com/a2a",
+            "protocolVersion": "0.3.0",
+        });
+        let mut inspection = Inspection::default();
+
+        a2a(&mut inspection, &card);
+
+        assert!(inspection.fields.iter().all(|f| f.label != "Interface"));
+        let i = &inspection.interfaces[0];
+        assert_eq!(
+            (i.url.as_str(), i.transport, i.version),
+            ("https://billing.example.com/a2a", "jsonrpc", "0.3")
+        );
     }
 }

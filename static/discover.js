@@ -123,11 +123,11 @@ function shellQuote(text) {
   return "'" + text.replace(/'/g, "'\\''") + "'";
 }
 
-function inspectorRows(flag, address) {
-  const quoted = shellQuote(address);
+function inspectorRows(flag, address, options = "") {
+  const args = flag + " " + shellQuote(address) + options;
   return [
-    ["With the binary", "a2a-inspector --port 8081 " + flag + " " + quoted],
-    ["With Docker", "docker run --rm -p 127.0.0.1:8081:8080 ghcr.io/a2aproject/a2a-inspector " + flag + " " + quoted],
+    ["With the binary", "a2a-inspector --port 8081 " + args],
+    ["With Docker", "docker run --rm -p 127.0.0.1:8081:8080 ghcr.io/a2aproject/a2a-inspector " + args],
   ];
 }
 
@@ -233,6 +233,12 @@ function renderInspection(panel, inspection, inlineText, a2aAddress) {
   }
   if (a2aAddress && a2aAddress.startsWith("https://")) {
     inspectorButton(add(panel, "div", undefined, "tools"), panel, "Test in A2A Inspector", inspectorRows("-a", a2aAddress));
+  } else {
+    // A card held in the catalog has no address of its own: connect to each interface instead.
+    for (const i of inspection.interfaces || []) {
+      const options = " --transport " + i.transport + " --a2a-version " + i.version;
+      inspectorButton(add(panel, "div", undefined, "tools"), panel, "Test " + i.url + " in A2A Inspector", inspectorRows("-e", i.url, options));
+    }
   }
   for (const remote of inspection.remotes || []) {
     const tools = add(panel, "div", undefined, "tools");
