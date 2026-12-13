@@ -1096,10 +1096,15 @@ fn data_hints(catalog: &AiCatalog) -> Vec<String> {
     mismatched
         .into_iter()
         .map(|(entry_type, expected, ids)| {
+            let example = ids[0];
+            let (which, their) = match (ids.len(), total) {
+                (1, 1) => (format!("The entry {example} is"), "its"),
+                (1, _) => (format!("1 of {total} entries, {example}, is"), "its"),
+                (n, _) if n == total => (format!("All {n} entries, for example {example}, are"), "their"),
+                (n, _) => (format!("{n} of {total} entries, for example {example}, are"), "their"),
+            };
             format!(
-                "{} of {total} entries are typed {entry_type} but their inline data isn't {expected} (for example {}), so clients can't use it.",
-                ids.len(),
-                ids[0]
+                "{which} typed {entry_type} but {their} inline data isn't {expected}, so clients can't use it."
             )
         })
         .collect()
@@ -1305,10 +1310,36 @@ mod tests {
         assert_eq!(
             hints(&catalog, None, None),
             [
-                "2 of 11 entries are typed application/mcp-server-card+json but their inline data isn't an MCP Server Card ($schema, name, version and description) (for example mcp-1), so clients can't use it.",
-                "1 of 11 entries are typed application/a2a-agent-card+json but their inline data isn't an A2A Agent Card (supportedInterfaces for 1.0, url for 0.3) (for example a2a-1), so clients can't use it.",
-                "1 of 11 entries are typed application/agent-skills+md but their inline data isn't Markdown text (for example skill-1), so clients can't use it.",
-                "1 of 11 entries are typed application/agent-skills+gzip but their inline data isn't an archive, which can only be linked with url (for example bundle-1), so clients can't use it.",
+                "2 of 11 entries, for example mcp-1, are typed application/mcp-server-card+json but their inline data isn't an MCP Server Card ($schema, name, version and description), so clients can't use it.",
+                "1 of 11 entries, a2a-1, is typed application/a2a-agent-card+json but its inline data isn't an A2A Agent Card (supportedInterfaces for 1.0, url for 0.3), so clients can't use it.",
+                "1 of 11 entries, skill-1, is typed application/agent-skills+md but its inline data isn't Markdown text, so clients can't use it.",
+                "1 of 11 entries, bundle-1, is typed application/agent-skills+gzip but its inline data isn't an archive, which can only be linked with url, so clients can't use it.",
+            ]
+        );
+    }
+
+    #[test]
+    fn inline_data_on_every_entry_is_not_counted_as_a_fraction() {
+        let one = parsed(
+            r#"{"specVersion":"0.9","host":{"displayName":"Dir"},"entries":[
+                {"identifier":"skill-1","type":"application/agent-skills+md","data":{}}]}"#,
+        );
+        let all = parsed(
+            r#"{"specVersion":"0.9","host":{"displayName":"Dir"},"entries":[
+                {"identifier":"skill-1","type":"application/agent-skills+md","data":{}},
+                {"identifier":"skill-2","type":"application/agent-skills+md","data":{}}]}"#,
+        );
+
+        assert_eq!(
+            data_hints(&one),
+            [
+                "The entry skill-1 is typed application/agent-skills+md but its inline data isn't Markdown text, so clients can't use it."
+            ]
+        );
+        assert_eq!(
+            data_hints(&all),
+            [
+                "All 2 entries, for example skill-1, are typed application/agent-skills+md but their inline data isn't Markdown text, so clients can't use it."
             ]
         );
     }
