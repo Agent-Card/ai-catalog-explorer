@@ -137,11 +137,20 @@ function catalog() {
   const name = $("host").value.trim();
   if (name) out.host = { displayName: name };
   const d = domain();
+  // Entries have no version, so each identifier must be unique: a repeated
+  // name gets -2, -3 and so on.
+  const used = new Set();
   out.entries = rows
     .filter((row) => row.name.trim() || row.url.trim())
     .map((row) => {
       const { kind } = TYPES.find((t) => t.type === row.type);
-      return { identifier: "urn:air:" + d + ":" + entryName(row) + ":" + kind, type: row.type, url: row.url.trim() };
+      const base = entryName(row);
+      let identifier = "urn:air:" + d + ":" + base + ":" + kind;
+      for (let n = 2; used.has(identifier); n++) {
+        identifier = "urn:air:" + d + ":" + base + "-" + n + ":" + kind;
+      }
+      used.add(identifier);
+      return { identifier, type: row.type, url: row.url.trim() };
     });
   return JSON.stringify(out, null, 2);
 }
