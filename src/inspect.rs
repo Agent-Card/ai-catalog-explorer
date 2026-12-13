@@ -260,8 +260,23 @@ fn a2a(inspection: &mut Inspection, card: &Value) {
     field(inspection, "Protocol", text(card, "protocolVersion"));
     field(inspection, "Endpoint", text(card, "url"));
     field(inspection, "Transport", text(card, "preferredTransport"));
-    // A2A 1.0 names each interface; 0.3 has one `url` with its transport.
+    // A2A 1.0 names each interface; 0.3 has one `url` with its transport, and can list
+    // more endpoints in `additionalInterfaces`.
     let declared = card.get("supportedInterfaces").and_then(Value::as_array);
+    let additional = match declared {
+        Some(_) => None,
+        None => card.get("additionalInterfaces").and_then(Value::as_array),
+    };
+    for interface in additional.into_iter().flatten().take(MAX_ITEMS) {
+        field(
+            inspection,
+            "Interface",
+            text(interface, "url").map(|url| match text(interface, "transport") {
+                Some(transport) => format!("{url} ({transport})"),
+                None => url,
+            }),
+        );
+    }
     for interface in declared.into_iter().flatten().take(MAX_ITEMS) {
         let about: Vec<String> = [
             text(interface, "protocolBinding"),
@@ -279,7 +294,7 @@ fn a2a(inspection: &mut Inspection, card: &Value) {
             }),
         );
     }
-    let interfaces = match declared {
+    let interfaces: Vec<_> = match declared {
         Some(declared) => declared
             .iter()
             .map(|i| {
@@ -287,12 +302,25 @@ fn a2a(inspection: &mut Inspection, card: &Value) {
                 (text(i, "url"), binding, text(i, "protocolVersion"))
             })
             .collect(),
-        None => vec![(
-            text(card, "url"),
-            text(card, "preferredTransport").or(Some("JSONRPC".into())),
-            text(card, "protocolVersion").or(Some("0.3".into())),
-        )],
+        None => {
+            let version = text(card, "protocolVersion").or(Some("0.3".into()));
+            let main = (
+                text(card, "url"),
+                text(card, "preferredTransport").or(Some("JSONRPC".into())),
+            );
+            std::iter::once(main)
+                .chain(
+                    additional
+                        .into_iter()
+                        .flatten()
+                        .map(|i| (text(i, "url"), text(i, "transport"))),
+                )
+                .map(|(url, transport)| (url, transport, version.clone()))
+                .collect()
+        }
     };
+    // A 0.3 card usually repeats its main `url` in `additionalInterfaces`.
+    let mut seen = std::collections::HashSet::new();
     inspection.interfaces = interfaces
         .into_iter()
         .filter_map(|(url, binding, version)| {
@@ -311,6 +339,7 @@ fn a2a(inspection: &mut Inspection, card: &Value) {
                 },
             })
         })
+        .filter(|i| seen.insert((i.url.clone(), i.transport, i.version)))
         .take(MAX_ITEMS)
         .collect();
     field(inspection, "Capabilities", enabled(card, "capabilities"));
@@ -595,6 +624,51 @@ mod tests {
         assert_eq!(
             (i.url.as_str(), i.transport, i.version),
             ("https://billing.example.com/a2a", "jsonrpc", "0.3")
+        );
+    }
+
+    #[test]
+    fn a2a_0_3_additional_interfaces_are_listed_and_testable() {
+        let card = serde_json::json!({
+            "name": "Billing",
+            "url": "https://billing.example.com/a2a",
+            "preferredTransport": "JSONRPC",
+            "protocolVersion": "0.3.0",
+            "additionalInterfaces": [
+                {"url": "https://billing.example.com/a2a", "transport": "JSONRPC"},
+                {"url": "https://billing.example.com/grpc", "transport": "GRPC"},
+                {"url": "slim://example/billing", "transport": "SLIMRPC"},
+            ],
+        });
+        let mut inspection = Inspection::default();
+
+        a2a(&mut inspection, &card);
+
+        let interfaces: Vec<&str> = inspection
+            .fields
+            .iter()
+            .filter(|f| f.label == "Interface")
+            .map(|f| f.value.as_str())
+            .collect();
+        assert_eq!(
+            interfaces,
+            [
+                "https://billing.example.com/a2a (JSONRPC)",
+                "https://billing.example.com/grpc (GRPC)",
+                "slim://example/billing (SLIMRPC)",
+            ]
+        );
+        let testable: Vec<_> = inspection
+            .interfaces
+            .iter()
+            .map(|i| (i.url.as_str(), i.transport, i.version))
+            .collect();
+        assert_eq!(
+            testable,
+            [
+                ("https://billing.example.com/a2a", "jsonrpc", "0.3"),
+                ("https://billing.example.com/grpc", "grpc", "0.3"),
+            ]
         );
     }
 }
