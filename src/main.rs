@@ -12,6 +12,7 @@ use std::sync::Arc;
 use ai_catalog::AiCatalog;
 use ai_catalog_discover::{Discovery, Error, Fetcher, discover_with};
 use ai_catalog_validate::{Diagnostic, Options, Outcome, Verification, validate, verify};
+use axum::body::Bytes;
 use axum::extract::{DefaultBodyLimit, Query, Request, State};
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::middleware::{self, Next};
@@ -57,12 +58,13 @@ struct App {
     pages: Pages,
 }
 
-/// The pages, pointing to the host's own catalog when `HOST_CATALOG_URL` is set.
+/// The pages, pointing to the host's own catalog when `HOST_CATALOG_URL` is set. They are
+/// `Bytes`, so a response shares the page instead of copying it.
 struct Pages {
-    index: String,
-    discover: String,
-    publish: String,
-    catalogs: String,
+    index: Bytes,
+    discover: Bytes,
+    publish: Bytes,
+    catalogs: Bytes,
     /// The `Link` header sent with every page.
     link: Option<HeaderValue>,
 }
@@ -75,9 +77,9 @@ impl Pages {
                 url.replace('&', "&amp;")
             )
         });
-        let page = |html: &str| match &element {
-            Some(element) => html.replacen("</head>", element, 1),
-            None => html.to_owned(),
+        let page = |html: &'static str| match &element {
+            Some(element) => Bytes::from(html.replacen("</head>", element, 1)),
+            None => Bytes::from_static(html.as_bytes()),
         };
         Self {
             index: page(INDEX),
@@ -93,8 +95,8 @@ impl Pages {
         }
     }
 
-    fn respond(&self, html: &str) -> Response {
-        let mut response = Html(html.to_owned()).into_response();
+    fn respond(&self, html: &Bytes) -> Response {
+        let mut response = Html(html.clone()).into_response();
         if let Some(link) = &self.link {
             response.headers_mut().insert(header::LINK, link.clone());
         }
@@ -1279,6 +1281,7 @@ mod tests {
 
     #[test]
     fn pages_point_to_the_host_catalog_when_it_is_set() {
+        let text = |page: &Bytes| std::str::from_utf8(page).unwrap().to_owned();
         let pages = Pages::new(Some("/.well-known/ai-catalog.json"));
         let link = pages.link.as_ref();
         assert_eq!(
@@ -1291,23 +1294,36 @@ mod tests {
             &pages.publish,
             &pages.catalogs,
         ] {
-            assert_eq!(page.matches(r#"<link rel="ai-catalog""#).count(), 1);
+            assert_eq!(text(page).matches(r#"<link rel="ai-catalog""#).count(), 1);
         }
 
         let found =
             |page, link| discover_with(&Host { page, link }, "https://example.com/").unwrap();
-        let by_header = found(&pages.index, link);
+        let index = text(&pages.index);
+        let by_header = found(&index, link);
         assert_eq!(by_header.method.as_str(), "link-header");
         assert_eq!(
             by_header.url.as_str(),
             "https://example.com/.well-known/ai-catalog.json"
         );
-        assert_eq!(found(&pages.index, None).method.as_str(), "html-link");
+        assert_eq!(found(&index, None).method.as_str(), "html-link");
 
         let plain = Pages::new(None);
         assert!(plain.link.is_none());
-        assert_eq!(plain.index, INDEX);
-        assert_eq!(found(&plain.index, None).method.as_str(), "well-known");
+        assert_eq!(plain.index, INDEX.as_bytes());
+        assert_eq!(found(INDEX, None).method.as_str(), "well-known");
+    }
+
+    #[test]
+    fn a_page_is_served_as_html_with_the_link_header() {
+        let pages = Pages::new(Some("/.well-known/ai-catalog.json"));
+        let response = pages.respond(&pages.index);
+
+        assert_eq!(
+            response.headers()[header::CONTENT_TYPE],
+            "text/html; charset=utf-8"
+        );
+        assert_eq!(response.headers().get(header::LINK), pages.link.as_ref());
     }
 
     #[test]
