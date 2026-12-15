@@ -12,10 +12,11 @@ use std::sync::Arc;
 use ai_catalog::AiCatalog;
 use ai_catalog_discover::{Discovery, Error, Fetcher, discover_with};
 use ai_catalog_validate::{Diagnostic, Options, Outcome, Verification, validate, verify};
+use axum::body::Bytes;
 use axum::extract::{DefaultBodyLimit, Query, Request, State};
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::middleware::{self, Next};
-use axum::response::{Html, Response};
+use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
@@ -54,6 +55,72 @@ struct App {
     directory_configured: bool,
     /// `None` when Directory is off, or the client could not be created.
     directory: Option<agntcy_dir::Client>,
+    pages: Pages,
+}
+
+/// The pages, pointing to the host's own catalog when `HOST_CATALOG_URL` is set. They are
+/// `Bytes`, so a response shares the page instead of copying it.
+struct Pages {
+    index: Bytes,
+    discover: Bytes,
+    publish: Bytes,
+    catalogs: Bytes,
+    /// The `Link` header sent with every page.
+    link: Option<HeaderValue>,
+}
+
+impl Pages {
+    fn new(host_catalog: Option<&str>) -> Self {
+        let element = host_catalog.map(|url| {
+            format!(
+                "<link rel=\"ai-catalog\" href=\"{}\" type=\"application/ai-catalog+json\">\n</head>",
+                url.replace('&', "&amp;")
+            )
+        });
+        let page = |html: &'static str| match &element {
+            Some(element) => Bytes::from(html.replacen("</head>", element, 1)),
+            None => Bytes::from_static(html.as_bytes()),
+        };
+        Self {
+            index: page(INDEX),
+            discover: page(DISCOVER),
+            publish: page(PUBLISH),
+            catalogs: page(CATALOGS),
+            link: host_catalog.map(|url| {
+                HeaderValue::from_str(&format!(
+                    "<{url}>; rel=\"ai-catalog\"; type=\"application/ai-catalog+json\""
+                ))
+                .expect("checked by host_catalog_url")
+            }),
+        }
+    }
+
+    fn respond(&self, html: &Bytes) -> Response {
+        let mut response = Html(html.clone()).into_response();
+        if let Some(link) = &self.link {
+            response.headers_mut().insert(header::LINK, link.clone());
+        }
+        response
+    }
+}
+
+/// `HOST_CATALOG_URL`, if set: a path on this host or an `https` URL that is safe to put
+/// in a header and an attribute.
+fn host_catalog_url(value: Option<&str>) -> Result<Option<&str>, String> {
+    let Some(url) = value.map(str::trim).filter(|v| !v.is_empty()) else {
+        return Ok(None);
+    };
+    let path = url.starts_with('/') && !url.starts_with("//");
+    let safe = url
+        .chars()
+        .all(|c| c.is_ascii_graphic() && !matches!(c, '<' | '>' | '"' | '\'' | '\\' | '`'));
+    if (path || url.starts_with("https://")) && safe {
+        Ok(Some(url))
+    } else {
+        Err(format!(
+            "HOST_CATALOG_URL must be a path such as /.well-known/ai-catalog.json or an https URL, without spaces, quotes or angle brackets: {url}"
+        ))
+    }
 }
 
 #[derive(Deserialize)]
@@ -165,6 +232,9 @@ impl From<&Diagnostic> for Issue {
 fn main() {
     let fetcher = Guarded::new().expect("cannot create the HTTP client");
     let index = Index::load(std::env::var("INDEX_FILE").unwrap_or_else(|_| "index.json".into()));
+    let host_catalog = std::env::var("HOST_CATALOG_URL").ok();
+    let pages =
+        Pages::new(host_catalog_url(host_catalog.as_deref()).unwrap_or_else(|e| panic!("{e}")));
     tokio::runtime::Runtime::new()
         .expect("cannot start the runtime")
         .block_on(async move {
@@ -175,6 +245,7 @@ fn main() {
                 index,
                 directory_configured,
                 directory,
+                pages,
             });
             let crawler = Arc::clone(&app);
             std::thread::spawn(move || crawl(&crawler));
@@ -184,10 +255,26 @@ fn main() {
 
 async fn serve(app: Arc<App>) {
     let router = Router::new()
-        .route("/", get(|| async { Html(INDEX) }))
-        .route("/discover", get(|| async { Html(DISCOVER) }))
-        .route("/publish", get(|| async { Html(PUBLISH) }))
-        .route("/catalogs", get(|| async { Html(CATALOGS) }))
+        .route(
+            "/",
+            get(|State(app): State<Arc<App>>| async move { app.pages.respond(&app.pages.index) }),
+        )
+        .route(
+            "/discover",
+            get(
+                |State(app): State<Arc<App>>| async move { app.pages.respond(&app.pages.discover) },
+            ),
+        )
+        .route(
+            "/publish",
+            get(|State(app): State<Arc<App>>| async move { app.pages.respond(&app.pages.publish) }),
+        )
+        .route(
+            "/catalogs",
+            get(
+                |State(app): State<Arc<App>>| async move { app.pages.respond(&app.pages.catalogs) },
+            ),
+        )
         .route(
             "/style.css",
             get(|| async { ([(header::CONTENT_TYPE, "text/css")], STYLE) }),
@@ -1155,6 +1242,111 @@ mod tests {
             Some((recent.saturating_sub(REFRESH_AFTER), true)),
             recent
         ));
+    }
+
+    /// Serves `page` at https://example.com/ and an empty catalog at /.well-known/ai-catalog.json.
+    struct Host<'a> {
+        page: &'a str,
+        link: Option<&'a HeaderValue>,
+    }
+
+    impl Fetcher for Host<'_> {
+        fn get(&self, url: &url::Url) -> Result<ai_catalog_discover::Response, String> {
+            let (content_type, link_headers, body) = match url.path() {
+                "/" => (
+                    "text/html; charset=utf-8",
+                    self.link
+                        .iter()
+                        .map(|l| l.to_str().unwrap().to_owned())
+                        .collect(),
+                    self.page.as_bytes().to_vec(),
+                ),
+                "/.well-known/ai-catalog.json" => (
+                    "application/ai-catalog+json",
+                    Vec::new(),
+                    br#"{"specVersion":"0.9","host":{"displayName":"Example"},"entries":[]}"#
+                        .to_vec(),
+                ),
+                _ => return Err(format!("unexpected request for {url}")),
+            };
+            Ok(ai_catalog_discover::Response {
+                url: url.clone(),
+                status: 200,
+                content_type: Some(content_type.into()),
+                link_headers,
+                body,
+            })
+        }
+    }
+
+    #[test]
+    fn pages_point_to_the_host_catalog_when_it_is_set() {
+        let text = |page: &Bytes| std::str::from_utf8(page).unwrap().to_owned();
+        let pages = Pages::new(Some("/.well-known/ai-catalog.json"));
+        let link = pages.link.as_ref();
+        assert_eq!(
+            link.unwrap(),
+            "</.well-known/ai-catalog.json>; rel=\"ai-catalog\"; type=\"application/ai-catalog+json\""
+        );
+        for page in [
+            &pages.index,
+            &pages.discover,
+            &pages.publish,
+            &pages.catalogs,
+        ] {
+            assert_eq!(text(page).matches(r#"<link rel="ai-catalog""#).count(), 1);
+        }
+
+        let found =
+            |page, link| discover_with(&Host { page, link }, "https://example.com/").unwrap();
+        let index = text(&pages.index);
+        let by_header = found(&index, link);
+        assert_eq!(by_header.method.as_str(), "link-header");
+        assert_eq!(
+            by_header.url.as_str(),
+            "https://example.com/.well-known/ai-catalog.json"
+        );
+        assert_eq!(found(&index, None).method.as_str(), "html-link");
+
+        let plain = Pages::new(None);
+        assert!(plain.link.is_none());
+        assert_eq!(plain.index, INDEX.as_bytes());
+        assert_eq!(found(INDEX, None).method.as_str(), "well-known");
+    }
+
+    #[test]
+    fn a_page_is_served_as_html_with_the_link_header() {
+        let pages = Pages::new(Some("/.well-known/ai-catalog.json"));
+        let response = pages.respond(&pages.index);
+
+        assert_eq!(
+            response.headers()[header::CONTENT_TYPE],
+            "text/html; charset=utf-8"
+        );
+        assert_eq!(response.headers().get(header::LINK), pages.link.as_ref());
+    }
+
+    #[test]
+    fn host_catalog_url_takes_a_path_or_an_https_url() {
+        assert_eq!(host_catalog_url(None), Ok(None));
+        assert_eq!(host_catalog_url(Some(" ")), Ok(None));
+        assert_eq!(
+            host_catalog_url(Some(" /.well-known/ai-catalog.json ")),
+            Ok(Some("/.well-known/ai-catalog.json"))
+        );
+        assert_eq!(
+            host_catalog_url(Some("https://example.com/c.json?a=1&b=2")),
+            Ok(Some("https://example.com/c.json?a=1&b=2"))
+        );
+        for bad in [
+            "http://example.com/c.json",
+            "//evil.example/c.json",
+            "/c.json\"><script>",
+            "/a b.json",
+            "c.json",
+        ] {
+            assert!(host_catalog_url(Some(bad)).is_err(), "{bad}");
+        }
     }
 
     struct Refuse;
