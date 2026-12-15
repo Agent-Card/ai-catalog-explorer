@@ -8,11 +8,15 @@ const WELL_KNOWN = "/.well-known/ai-catalog.json";
 const MEDIA_TYPE = "application/ai-catalog+json";
 
 const TYPES = [
-  { type: "application/mcp-server-card+json", label: "MCP server card", ns: "mcp" },
-  { type: "application/a2a-agent-card+json", label: "A2A agent card", ns: "a2a" },
-  { type: "application/agent-skills+zip", label: "Agent skill (zip)", ns: "skill" },
-  { type: "application/agent-plugins+zip", label: "Agent plugin (zip)", ns: "agent" },
-  { type: "application/ai-catalog+json", label: "Another catalog", ns: "catalog" },
+  { type: "application/mcp-server-card+json", label: "MCP server card", kind: "mcp" },
+  { type: "application/a2a-agent-card+json", label: "A2A agent card", kind: "a2a" },
+  { type: "application/agent-skills+md", label: "Agent skill (SKILL.md)", kind: "skill" },
+  { type: "application/agent-skills+zip", label: "Agent skill (zip)", kind: "skill" },
+  { type: "application/agent-skills+gzip", label: "Agent skill (tar.gz)", kind: "skill" },
+  { type: "application/agent-skills+json", label: "Agent skill metadata (JSON)", kind: "skill" },
+  { type: "application/agent-plugins+zip", label: "Agent plugin (zip)", kind: "plugin" },
+  { type: "application/agent-plugins+gzip", label: "Agent plugin (tar.gz)", kind: "plugin" },
+  { type: "application/ai-catalog+json", label: "Another catalog", kind: "catalog" },
 ];
 
 const HOSTS = [
@@ -129,15 +133,24 @@ function entryName(row) {
 }
 
 function catalog() {
-  const out = { specVersion: "1.0" };
+  const out = { specVersion: "0.9" };
   const name = $("host").value.trim();
   if (name) out.host = { displayName: name };
   const d = domain();
+  // Entries have no version, so each identifier must be unique: a repeated
+  // name gets -2, -3 and so on.
+  const used = new Set();
   out.entries = rows
     .filter((row) => row.name.trim() || row.url.trim())
     .map((row) => {
-      const kind = TYPES.find((t) => t.type === row.type);
-      return { identifier: "urn:air:" + d + ":" + kind.ns + ":" + entryName(row), type: row.type, url: row.url.trim() };
+      const { kind } = TYPES.find((t) => t.type === row.type);
+      const base = entryName(row);
+      let identifier = "urn:air:" + d + ":" + base + ":" + kind;
+      for (let n = 2; used.has(identifier); n++) {
+        identifier = "urn:air:" + d + ":" + base + "-" + n + ":" + kind;
+      }
+      used.add(identifier);
+      return { identifier, type: row.type, url: row.url.trim() };
     });
   return JSON.stringify(out, null, 2);
 }
