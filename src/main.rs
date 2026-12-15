@@ -1071,10 +1071,69 @@ fn hints(catalog: &AiCatalog, url: Option<&str>, media_type: Option<&str>) -> Ve
         }
         hints.push(hint);
     }
+    hints.extend(data_hints(catalog));
     if let Some(url) = url {
         hints.extend(trust_hints(catalog, url, media_type));
     }
     hints
+}
+
+/// Entries whose inline `data` is not what their type says, one hint per type.
+fn data_hints(catalog: &AiCatalog) -> Vec<String> {
+    let mut mismatched: Vec<(String, &'static str, Vec<&str>)> = Vec::new();
+    for entry in &catalog.entries {
+        let Some(data) = &entry.data else { continue };
+        let entry_type = base_type(&entry.entry_type);
+        let Some(expected) = expected_data(&entry_type, data) else {
+            continue;
+        };
+        match mismatched.iter_mut().find(|(t, _, _)| *t == entry_type) {
+            Some((_, _, ids)) => ids.push(&entry.identifier),
+            None => mismatched.push((entry_type, expected, vec![&entry.identifier])),
+        }
+    }
+    let total = catalog.entries.len();
+    mismatched
+        .into_iter()
+        .map(|(entry_type, expected, ids)| {
+            let example = ids[0];
+            let (which, their) = match (ids.len(), total) {
+                (1, 1) => (format!("The entry {example} is"), "its"),
+                (1, _) => (format!("1 of {total} entries, {example}, is"), "its"),
+                (n, _) if n == total => (format!("All {n} entries, for example {example}, are"), "their"),
+                (n, _) => (format!("{n} of {total} entries, for example {example}, are"), "their"),
+            };
+            format!(
+                "{which} typed {entry_type} but {their} inline data isn't {expected}, so clients can't use it."
+            )
+        })
+        .collect()
+}
+
+/// What inline `data` of this type must be, when it isn't: `None` for a match or a type
+/// the explorer doesn't check.
+fn expected_data(entry_type: &str, data: &serde_json::Value) -> Option<&'static str> {
+    let has = |key: &str| data.get(key).is_some_and(|v| !v.is_null());
+    let (fits, expected) = match entry_type {
+        "application/mcp-server-card+json" => (
+            ["$schema", "name", "version", "description"]
+                .into_iter()
+                .all(has),
+            "an MCP Server Card ($schema, name, version and description)",
+        ),
+        "application/a2a-agent-card+json" => (
+            data.get("supportedInterfaces")
+                .is_some_and(|v| v.is_array())
+                || data.get("url").is_some_and(|v| v.is_string()),
+            "an A2A Agent Card (supportedInterfaces for 1.0, url for 0.3)",
+        ),
+        "application/agent-skills+md" => (data.is_string(), "Markdown text"),
+        t if t.ends_with("+zip") || t.ends_with("+gzip") => {
+            (false, "an archive, which can only be linked with url")
+        }
+        _ => return None,
+    };
+    (!fits).then_some(expected)
 }
 
 /// What stands between the catalog and the Trusted level, for things the specification allows.
@@ -1227,6 +1286,60 @@ mod tests {
             hints(&all, None, None),
             [
                 "All 2 entries carry members the specification does not define: cid. Consumers ignore them."
+            ]
+        );
+    }
+
+    #[test]
+    fn inline_data_that_does_not_match_its_type_is_named() {
+        let catalog = parsed(
+            r##"{"specVersion":"0.9","host":{"displayName":"Dir"},"entries":[
+                {"identifier":"mcp-1","type":"application/mcp-server-card+json","data":{"name":"x","mcp_data":{}}},
+                {"identifier":"mcp-2","type":"application/mcp-server-card+json","data":{"name":"y","connections":[]}},
+                {"identifier":"mcp-ok","type":"application/mcp-server-card+json","data":{"$schema":"https://s","name":"z","version":"1","description":"d"}},
+                {"identifier":"a2a-1","type":"application/a2a-agent-card+json","data":{"card_data":{},"card_schema_version":"v1.0.0"}},
+                {"identifier":"a2a-ok","type":"application/a2a-agent-card+json; charset=utf-8","data":{"supportedInterfaces":[]}},
+                {"identifier":"a2a-03","type":"application/a2a-agent-card+json","data":{"url":"https://a.example/a2a"}},
+                {"identifier":"skill-1","type":"application/agent-skills+md","data":{"skill_file":"SKILL.md"}},
+                {"identifier":"skill-ok","type":"application/agent-skills+md","data":"---\nname: s\n---\n"},
+                {"identifier":"bundle-1","type":"application/agent-skills+gzip","data":{"artifacts":[]}},
+                {"identifier":"bundle-ok","type":"application/agent-skills+gzip","url":"https://a.example/s.tar.gz"},
+                {"identifier":"other","type":"application/agent-card+json","data":{"tools":[]}}]}"##,
+        );
+
+        assert_eq!(
+            hints(&catalog, None, None),
+            [
+                "2 of 11 entries, for example mcp-1, are typed application/mcp-server-card+json but their inline data isn't an MCP Server Card ($schema, name, version and description), so clients can't use it.",
+                "1 of 11 entries, a2a-1, is typed application/a2a-agent-card+json but its inline data isn't an A2A Agent Card (supportedInterfaces for 1.0, url for 0.3), so clients can't use it.",
+                "1 of 11 entries, skill-1, is typed application/agent-skills+md but its inline data isn't Markdown text, so clients can't use it.",
+                "1 of 11 entries, bundle-1, is typed application/agent-skills+gzip but its inline data isn't an archive, which can only be linked with url, so clients can't use it.",
+            ]
+        );
+    }
+
+    #[test]
+    fn inline_data_on_every_entry_is_not_counted_as_a_fraction() {
+        let one = parsed(
+            r#"{"specVersion":"0.9","host":{"displayName":"Dir"},"entries":[
+                {"identifier":"skill-1","type":"application/agent-skills+md","data":{}}]}"#,
+        );
+        let all = parsed(
+            r#"{"specVersion":"0.9","host":{"displayName":"Dir"},"entries":[
+                {"identifier":"skill-1","type":"application/agent-skills+md","data":{}},
+                {"identifier":"skill-2","type":"application/agent-skills+md","data":{}}]}"#,
+        );
+
+        assert_eq!(
+            data_hints(&one),
+            [
+                "The entry skill-1 is typed application/agent-skills+md but its inline data isn't Markdown text, so clients can't use it."
+            ]
+        );
+        assert_eq!(
+            data_hints(&all),
+            [
+                "All 2 entries, for example skill-1, are typed application/agent-skills+md but their inline data isn't Markdown text, so clients can't use it."
             ]
         );
     }
