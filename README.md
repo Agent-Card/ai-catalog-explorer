@@ -25,6 +25,15 @@ cargo run --release        # http://127.0.0.1:8080
 
 The index starts from the domains in [`data/seeds.txt`](data/seeds.txt), which are compiled into the binary, plus every catalog added through the page. Delete `index.json` to start again from the seeds.
 
+## Container
+
+```sh
+docker build -t ai-catalog-explorer .
+docker run --read-only -v ai-catalog-explorer:/data -p 8080:8080 ai-catalog-explorer
+```
+
+Images for `linux/amd64` and `linux/arm64` are published to `ghcr.io/agntcy/ai-catalog-explorer`: `vX.Y.Z` for a release tag, `main` and `sha-<commit>` for the default branch. The image runs as a non-root user (UID 65532), listens on `0.0.0.0:8080` and keeps the index in `/data/index.json`. Mount a volume on `/data` to keep it across restarts. The image does not include `dirctl`, so catalogs are not imported unless you add it and set `DIRCTL_PATH`. The process stops on `SIGTERM`, after the requests in progress finish.
+
 ## Safety
 
 Requests are limited to public `https` hosts on port 443. Private, loopback and link-local addresses are refused, including after DNS resolution and redirects. Concurrent requests and the number of fetches per lookup are capped, fetched content is shown as text, and the content security policy blocks inline scripts.

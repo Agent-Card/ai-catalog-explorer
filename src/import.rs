@@ -317,14 +317,23 @@ mod tests {
         dir
     }
 
+    // A child process writes the script, so this process never holds it open
+    // for writing. If it did, a test running in parallel could fork at that
+    // moment, its child would inherit the descriptor, and running the script
+    // before that child execs fails on Linux with "Text file busy" (ETXTBSY).
     fn script(dir: &Path, name: &str, body: &str) -> PathBuf {
         let path = dir.join(name);
-        std::fs::write(&path, body).unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
+        let status = Command::new("/bin/sh")
+            .args([
+                "-c",
+                r#"printf '%s' "$1" > "$2" && chmod 755 "$2""#,
+                "sh",
+                body,
+            ])
+            .arg(&path)
+            .status()
+            .unwrap();
+        assert!(status.success(), "could not write {}", path.display());
         path
     }
 
