@@ -39,6 +39,9 @@ pub struct Record {
     /// CID of the OASF record in Directory that stores this catalog.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cid: Option<String>,
+    /// SHA-256 of the catalog document behind `cid`, as it was imported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub imported_digest: Option<String>,
 }
 
 impl Record {
@@ -55,6 +58,7 @@ impl Record {
             items: Vec::new(),
             checked: now(),
             cid: None,
+            imported_digest: None,
         }
     }
 
@@ -159,6 +163,15 @@ impl Index {
             .iter()
             .find(|r| r.input.eq_ignore_ascii_case(input))
             .map(|r| (r.checked, r.status == "ok"))
+    }
+
+    /// The CID of the catalog last imported for `input`, with the digest of that
+    /// document when it is known.
+    pub fn imported(&self, input: &str) -> Option<(String, Option<String>)> {
+        self.lock()
+            .iter()
+            .find(|r| r.input.eq_ignore_ascii_case(input))
+            .and_then(|r| Some((r.cid.clone()?, r.imported_digest.clone())))
     }
 
     pub fn cid(&self, input: &str) -> Option<String> {
@@ -340,6 +353,29 @@ fn stats(records: &[Record]) -> Stats {
     }
 }
 
+/// SHA-256 of a catalog document, as `sha256:<hex>`.
+pub fn document_digest(bytes: &[u8]) -> String {
+    use sha2::{Digest as _, Sha256};
+    use std::fmt::Write as _;
+    let mut digest = String::from("sha256:");
+    for byte in Sha256::digest(bytes).iter() {
+        let _ = write!(digest, "{byte:02x}");
+    }
+    digest
+}
+
+/// The CID and digest to keep when a catalog is added again: only while the
+/// document just fetched is the one imported earlier. A changed document
+/// keeps nothing, so the crawler imports it again on its next pass.
+pub fn unchanged_import(
+    stored: Option<(String, Option<String>)>,
+    document: Option<&[u8]>,
+) -> Option<(String, String)> {
+    let (cid, digest) = stored?;
+    let digest = digest?;
+    (document_digest(document?) == digest).then_some((cid, digest))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -411,6 +447,63 @@ mod tests {
         .unwrap();
 
         assert_eq!(records[0].cid, None);
+    }
+
+    #[test]
+    fn a_document_digest_is_sha256_in_hex() {
+        assert_eq!(
+            document_digest(b"abc"),
+            "sha256:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        );
+    }
+
+    #[test]
+    fn an_unchanged_document_keeps_its_import() {
+        let stored = Some(("cid-1".to_owned(), Some(document_digest(b"v1"))));
+        assert_eq!(
+            unchanged_import(stored, Some(b"v1")),
+            Some(("cid-1".to_owned(), document_digest(b"v1")))
+        );
+    }
+
+    #[test]
+    fn a_changed_or_unknown_document_keeps_nothing() {
+        let stored = || Some(("cid-1".to_owned(), Some(document_digest(b"v1"))));
+        assert_eq!(unchanged_import(stored(), Some(b"v2")), None);
+        assert_eq!(unchanged_import(stored(), None), None);
+        assert_eq!(
+            unchanged_import(Some(("cid-1".to_owned(), None)), Some(b"v1")),
+            None
+        );
+        assert_eq!(unchanged_import(None, Some(b"v1")), None);
+    }
+
+    #[test]
+    fn the_imported_digest_is_saved_and_old_indexes_still_load() {
+        let dir = std::env::temp_dir().join(format!("ace-digest-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("index.json");
+        let index = Index::load(&path);
+        index.upsert(Record {
+            cid: Some("cid-1".into()),
+            imported_digest: Some(document_digest(b"v1")),
+            ..Record::new("a.example")
+        });
+        assert_eq!(
+            Index::load(&path).imported("A.example"),
+            Some(("cid-1".to_owned(), Some(document_digest(b"v1"))))
+        );
+
+        std::fs::write(
+            &path,
+            r#"[{"input":"b.example","catalog_url":null,"method":null,"status":"ok","reason":null,"level":"minimal","valid":true,"host":null,"items":[],"checked":1,"cid":"cid-2"}]"#,
+        )
+        .unwrap();
+        assert_eq!(
+            Index::load(&path).imported("b.example"),
+            Some(("cid-2".to_owned(), None))
+        );
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]
