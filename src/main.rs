@@ -474,9 +474,10 @@ async fn submit_catalog(
 /// Checks the seed list and everything submitted, again once a record is a day old.
 ///
 /// A catalog that was fetched is imported with `dirctl`, one catalog per run,
-/// when `DIRCTL_PATH` names that executable. The file is removed after the
-/// import. The CID from that import is stored on the index record. An import
-/// that returns no CID is logged and skipped.
+/// when `DIRCTL_PATH` names an executable newer than v1.9.2. The file is
+/// removed after the import. The CID from that import is stored on the index
+/// record. An import that returns no CID is logged and skipped. v1.9.2 and
+/// older are logged and left unused.
 fn crawl(app: &App) {
     let dirctl = match import::locate() {
         Ok(bin) => bin,

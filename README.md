@@ -20,7 +20,7 @@ cargo run --release        # http://127.0.0.1:8080
 | --- | --- | --- |
 | `BIND` | `127.0.0.1:8080` | Address to listen on. |
 | `INDEX_FILE` | `index.json` | Where the index is stored, relative to the current directory. |
-| `DIRCTL_PATH` | unset | `dirctl` executable. Catalogs are imported only when this is set. A bare name is resolved on `PATH`. |
+| `DIRCTL_PATH` | unset | `dirctl` executable, v1.9.3 or newer. Catalogs are imported only when this is set. A bare name is resolved on `PATH`. v1.9.2 and older are refused. |
 | `DIRECTORY_CLIENT_SERVER_ADDRESS` | unset | Directory server. Discover reads a catalog from here when this is set and the index record has a CID, and shows that record's security scan on each entry. Other `DIRECTORY_CLIENT_*` settings belong to the Dir SDK, including authentication. |
 
 The index starts from the domains in [`data/seeds.txt`](data/seeds.txt), which are compiled into the binary, plus every catalog added through the page. Delete `index.json` to start again from the seeds.

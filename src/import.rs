@@ -4,8 +4,9 @@
 //! Imports a fetched AI Catalog document with the `dirctl` executable.
 //!
 //! `dirctl` is not linked into this binary. Catalogs are imported only when
-//! `DIRCTL_PATH` names the executable. An unset or blank variable leaves
-//! import off, and `PATH` is not searched for `dirctl`.
+//! `DIRCTL_PATH` names an executable newer than v1.9.2. That release and
+//! anything older do not support the import features used here. An unset or
+//! blank variable leaves import off.
 
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
@@ -16,31 +17,90 @@ use serde::Deserialize;
 /// The `dirctl` binary named by `DIRCTL_PATH`.
 ///
 /// `Ok(None)` means import is off. `Err` means the variable is set but that
-/// executable cannot be run.
+/// executable cannot be run, or it is v1.9.2 or older.
 pub fn locate() -> Result<Option<PathBuf>, String> {
     let configured = std::env::var("DIRCTL_PATH").ok();
     let path = std::env::var_os("PATH");
     locate_in(configured.as_deref(), path.as_deref())
 }
 
+/// v1.9.2 and older do not support the import features used here.
+const OLDEST_REFUSED: (u64, u64, u64) = (1, 9, 2);
+
 fn locate_in(configured: Option<&str>, path: Option<&OsStr>) -> Result<Option<PathBuf>, String> {
     let Some(value) = configured.map(str::trim).filter(|value| !value.is_empty()) else {
         return Ok(None);
     };
-    let binary = PathBuf::from(value);
-    if binary.components().count() == 1 {
-        return search_path(path, value).map(Some).ok_or_else(|| {
+    let candidate = PathBuf::from(value);
+    let binary = if candidate.components().count() == 1 {
+        search_path(path, value).ok_or_else(|| {
             format!("warning: dirctl was not found at {value}; catalogs will not be imported")
-        });
-    }
-    if is_runnable(&binary) {
-        Ok(Some(binary))
+        })?
+    } else if is_runnable(&candidate) {
+        candidate
     } else {
-        Err(format!(
+        return Err(format!(
             "warning: dirctl was not found at {}; catalogs will not be imported",
-            binary.display()
-        ))
+            candidate.display()
+        ));
+    };
+    supported_release(&binary)?;
+    Ok(Some(binary))
+}
+
+/// Refuses a `dirctl` that is v1.9.2 or older, or that does not report a release.
+///
+/// `dirctl version` prints `Application Version: vX.Y.Z (commit)` on stdout.
+/// A release that cannot be read is refused, so an unknown build is not
+/// treated as new enough.
+fn supported_release(bin: &Path) -> Result<(), String> {
+    let output = Command::new(bin).arg("version").output().map_err(|error| {
+        format!(
+            "warning: cannot run {} version: {error}; catalogs will not be imported",
+            bin.display()
+        )
+    })?;
+    let end = output.stdout.len().min(512);
+    let text = String::from_utf8_lossy(&output.stdout[..end]);
+    match release_from(&text) {
+        Some(release) if release > OLDEST_REFUSED => Ok(()),
+        Some(release) => Err(format!(
+            "warning: dirctl {} is v1.9.2 or older and does not support catalog import; catalogs will not be imported",
+            show_release(release)
+        )),
+        None => Err(format!(
+            "warning: {} did not report a dirctl version; catalogs will not be imported",
+            bin.display()
+        )),
     }
+}
+
+fn show_release((major, minor, patch): (u64, u64, u64)) -> String {
+    format!("v{major}.{minor}.{patch}")
+}
+
+/// The release in one `dirctl version` line.
+fn release_from(output: &str) -> Option<(u64, u64, u64)> {
+    let token = output
+        .lines()
+        .next()
+        .unwrap_or("")
+        .split_once("Application Version:")?
+        .1
+        .split_whitespace()
+        .next()?;
+    parse_release(token)
+}
+
+/// `v1.9.3`, `1.9.3`, or the same with a prerelease or build suffix.
+fn parse_release(token: &str) -> Option<(u64, u64, u64)> {
+    let token = token.strip_prefix('v').unwrap_or(token);
+    let numbers = token.split(['-', '+']).next().unwrap_or(token);
+    let mut parts = numbers.split('.');
+    let major = parts.next()?.parse().ok()?;
+    let minor = parts.next()?.parse().ok()?;
+    let patch = parts.next()?.parse().ok()?;
+    parts.next().is_none().then_some((major, minor, patch))
 }
 
 /// Writes `bytes` to `file`, imports that one catalog, and removes the file.
@@ -279,7 +339,11 @@ mod tests {
     #[test]
     fn import_runs_only_when_dirctl_path_is_set() {
         let dir = scratch();
-        let bin = script(&dir, "dirctl", "#!/bin/sh\nexit 0\n");
+        let bin = script(
+            &dir,
+            "dirctl",
+            "#!/bin/sh\nprintf '%s' 'Application Version: v1.9.3 (abc)'\n",
+        );
         let unset = locate_in(None, Some(dir.as_os_str())).unwrap();
         assert!(unset.is_none());
         let blank = locate_in(Some("  "), Some(dir.as_os_str())).unwrap();
@@ -293,6 +357,68 @@ mod tests {
             .unwrap();
         assert_eq!(named, bin);
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn dirctl_v1_9_2_and_older_are_refused() {
+        let dir = scratch();
+        let old = script(
+            &dir,
+            "dirctl",
+            "#!/bin/sh\nprintf '%s' 'Application Version: v1.9.2 (abc)'\n",
+        );
+        let refused = locate_in(Some(old.to_str().unwrap()), None).unwrap_err();
+        assert!(refused.contains("v1.9.2"), "{refused}");
+        assert!(refused.contains("will not be imported"), "{refused}");
+
+        let named = locate_in(Some("dirctl"), Some(dir.as_os_str())).unwrap_err();
+        assert!(named.contains("v1.9.2"), "{named}");
+
+        let quiet = script(&dir, "quiet", "#!/bin/sh\nexit 0\n");
+        let unread = locate_in(Some(quiet.to_str().unwrap()), None).unwrap_err();
+        assert!(unread.contains("did not report"), "{unread}");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_release_newer_than_v1_9_2_is_accepted() {
+        assert!(
+            release_from("Application Version: v1.9.3 (abc)").is_some_and(|v| v > OLDEST_REFUSED)
+        );
+        assert!(
+            release_from("Application Version: v1.9.10 (abc)").is_some_and(|v| v > OLDEST_REFUSED)
+        );
+        assert!(release_from("Application Version: v1.10.0").is_some_and(|v| v > OLDEST_REFUSED));
+        assert!(
+            release_from("Application Version: v2.0.0 (abc)").is_some_and(|v| v > OLDEST_REFUSED)
+        );
+        assert!(
+            release_from("Application Version: v1.9.3-rc.1 (abc)")
+                .is_some_and(|v| v > OLDEST_REFUSED)
+        );
+
+        assert_eq!(
+            release_from("Application Version: v1.9.2 (abc)"),
+            Some((1, 9, 2))
+        );
+        assert_eq!(release_from("Application Version: v1.9.2"), Some((1, 9, 2)));
+        assert_eq!(
+            release_from("Application Version: v1.0.0 (abc)"),
+            Some((1, 0, 0))
+        );
+        assert_eq!(
+            release_from("Application Version: v0.2.3 (abc)"),
+            Some((0, 2, 3))
+        );
+        assert_eq!(
+            release_from("Application Version: v1.9.2-rc.1"),
+            Some((1, 9, 2))
+        );
+
+        assert!(release_from("").is_none());
+        assert!(release_from("Application Version: dev (abc)").is_none());
+        assert!(release_from("Application Version: ()").is_none());
+        assert!(release_from("dirctl version v1.10.0").is_none());
     }
 
     #[test]
