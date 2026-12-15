@@ -960,6 +960,30 @@ fn hints(catalog: &AiCatalog, url: Option<&str>, media_type: Option<&str>) -> Ve
             names.join(", ")
         ));
     }
+    let carriers: Vec<_> = catalog
+        .entries
+        .iter()
+        .filter(|e| !e.extra_fields.is_empty())
+        .collect();
+    if !carriers.is_empty() {
+        let names: std::collections::BTreeSet<&str> = carriers
+            .iter()
+            .flat_map(|e| e.extra_fields.keys().map(String::as_str))
+            .collect();
+        let which = match (carriers.len(), catalog.entries.len()) {
+            (1, 1) => "The entry carries".to_owned(),
+            (n, total) if n == total => format!("All {total} entries carry"),
+            (n, total) => format!("{n} of {total} entries carry"),
+        };
+        let mut hint = format!(
+            "{which} members the specification does not define: {}. Consumers ignore them.",
+            names.iter().copied().collect::<Vec<_>>().join(", ")
+        );
+        if names.contains("trustManifest") {
+            hint.push_str(" Spec 0.9 replaced trustManifest with trustManifests, which is a list.");
+        }
+        hints.push(hint);
+    }
     if let Some(url) = url {
         hints.extend(trust_hints(catalog, url, media_type));
     }
@@ -1074,6 +1098,49 @@ mod tests {
                 Some("application/ai-catalog+json")
             )
             .is_empty()
+        );
+    }
+
+    #[test]
+    fn undefined_members_on_entries_are_named_and_counted() {
+        let catalog = parsed(
+            r#"{"specVersion":"1.0","host":{"displayName":"Dir"},"entries":[
+                {"identifier":"a","type":"application/mcp-server-card+json","url":"https://dir.example/a","trustManifest":{}},
+                {"identifier":"b","type":"application/mcp-server-card+json","url":"https://dir.example/b","trustManifest":{},"cid":"x"},
+                {"identifier":"c","type":"application/mcp-server-card+json","url":"https://dir.example/c","extensions":{"org.example":{}}}]}"#,
+        );
+
+        assert_eq!(
+            hints(&catalog, None, None),
+            [
+                "2 of 3 entries carry members the specification does not define: cid, trustManifest. Consumers ignore them. Spec 0.9 replaced trustManifest with trustManifests, which is a list."
+            ]
+        );
+    }
+
+    #[test]
+    fn undefined_members_on_every_entry_are_not_counted_as_a_fraction() {
+        let one = parsed(
+            r#"{"specVersion":"1.0","host":{"displayName":"Dir"},"entries":[
+                {"identifier":"a","type":"application/mcp-server-card+json","url":"https://dir.example/a","cid":"x"}]}"#,
+        );
+        let all = parsed(
+            r#"{"specVersion":"1.0","host":{"displayName":"Dir"},"entries":[
+                {"identifier":"a","type":"application/mcp-server-card+json","url":"https://dir.example/a","cid":"x"},
+                {"identifier":"b","type":"application/mcp-server-card+json","url":"https://dir.example/b","cid":"y"}]}"#,
+        );
+
+        assert_eq!(
+            hints(&one, None, None),
+            [
+                "The entry carries members the specification does not define: cid. Consumers ignore them."
+            ]
+        );
+        assert_eq!(
+            hints(&all, None, None),
+            [
+                "All 2 entries carry members the specification does not define: cid. Consumers ignore them."
+            ]
         );
     }
 
