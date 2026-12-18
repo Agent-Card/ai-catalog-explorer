@@ -26,6 +26,7 @@ use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 use tokio::sync::Semaphore;
 
+use directory::{DirApi, Directory as _};
 use fetch::{Evidence, Guarded, Hop, Tracing};
 use index::{Index, Query as IndexQuery, Record};
 use inspect::Inspection;
@@ -52,15 +53,17 @@ const REFRESH_AFTER: u64 = 24 * 60 * 60;
 const CRAWL_PAUSE: u64 = 60 * 60;
 /// A catalog that was not found is checked again this soon, or at the refresh if that is sooner.
 const RETRY_AFTER: u64 = 60 * 60;
+/// Scan reports the index page reads from Directory at once.
+const MAX_SCAN_PULLS: usize = 8;
 
 struct App {
     fetcher: Guarded,
     slots: Semaphore,
     index: Index,
-    /// Set when `DIRECTORY_CLIENT_SERVER_ADDRESS` names a server.
+    /// Set when `DIRECTORY_GATEWAY_URL` names a Directory.
     directory_configured: bool,
-    /// `None` when Directory is off, or the client could not be created.
-    directory: Option<agntcy_dir::Client>,
+    /// `None` when Directory is off, or its URL could not be used.
+    directory: Option<DirApi>,
     pages: Pages,
 }
 
@@ -202,6 +205,13 @@ struct EntryView {
     /// the record has no scan, or the reports could not be read.
     #[serde(skip_serializing_if = "Option::is_none")]
     scan: Option<directory::ScanView>,
+    /// For a catalog the explorer has not indexed: the indexed catalog in
+    /// which Directory scanned this same entry.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    scan_via: Option<String>,
+    /// The entry's version, to match a scan by.
+    #[serde(skip)]
+    version: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -270,7 +280,7 @@ fn main() {
     tokio::runtime::Runtime::new()
         .expect("cannot start the runtime")
         .block_on(async move {
-            let (directory_configured, directory) = directory::client_from_env().await;
+            let (directory_configured, directory) = DirApi::from_env();
             let app = Arc::new(App {
                 fetcher,
                 slots: Semaphore::new(MAX_CONCURRENT),
@@ -433,7 +443,8 @@ async fn discover(
     State(app): State<Arc<App>>,
     Query(params): Query<Params>,
 ) -> Result<Json<Report>, (StatusCode, &'static str)> {
-    if params.domain.len() > MAX_INPUT {
+    // A nested catalog is opened by its URL, which can be longer than a domain.
+    if params.domain.len() > MAX_URL {
         return Err((StatusCode::BAD_REQUEST, "that input is too long"));
     }
     let permit = app.slots.try_acquire().map_err(|_| {
@@ -446,13 +457,64 @@ async fn discover(
     let report = if let Some(stored) = app.index.stored(&input) {
         from_directory(Arc::clone(&app), input, stored).await
     } else {
-        let app = Arc::clone(&app);
-        tokio::task::spawn_blocking(move || run(&app.fetcher, &input).0)
-            .await
-            .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "discovery failed"))?
+        let input_for_run = input.clone();
+        let fetcher_app = Arc::clone(&app);
+        let mut report =
+            tokio::task::spawn_blocking(move || run(&fetcher_app.fetcher, &input_for_run).0)
+                .await
+                .map_err(|_| (StatusCode::INTERNAL_SERVER_ERROR, "discovery failed"))?;
+        scans_from_index(&app, &mut report).await;
+        report
     };
     drop(permit);
     Ok(Json(report))
+}
+
+/// Gives each entry of a catalog the explorer has not indexed the scan
+/// Directory made of the same entry (identifier, version and digest) in a
+/// catalog it has indexed, naming that catalog. Only this explorer's Directory scans
+/// count: nothing the catalog itself claims.
+async fn scans_from_index(app: &App, report: &mut Report) {
+    let Some(dir) = &app.directory else { return };
+    if !report.entries.iter().any(|e| e.scan.is_none() && !e.nested) {
+        return;
+    }
+    let stored = app.index.stored_catalogs();
+    let (labels, cids): (Vec<String>, Vec<String>) = stored.into_iter().unzip();
+    let mut pulls = tokio::task::JoinSet::new();
+    let slots = Arc::new(Semaphore::new(MAX_SCAN_PULLS));
+    for (position, cid) in cids.into_iter().enumerate() {
+        let (dir, slots) = (dir.clone(), Arc::clone(&slots));
+        pulls.spawn(async move {
+            let _slot = slots.acquire_owned().await;
+            (position, dir.scans(&cid).await)
+        });
+    }
+    let mut pulled = Vec::new();
+    while let Some(joined) = pulls.join_next().await {
+        if let Ok(found) = joined {
+            pulled.push(found);
+        }
+    }
+    pulled.sort_by_key(|(position, _)| *position);
+    for entry in report
+        .entries
+        .iter_mut()
+        .filter(|e| e.scan.is_none() && !e.nested)
+    {
+        for (position, scans) in &pulled {
+            if let Some(view) = directory::scan_for_pinned(
+                &entry.identifier,
+                entry.version.as_deref(),
+                entry.digest.as_deref(),
+                &scans.entries,
+            ) {
+                entry.scan = Some(view);
+                entry.scan_via = labels.get(*position).cloned();
+                break;
+            }
+        }
+    }
 }
 
 /// The catalog document comes from Directory. When Directory does not answer,
@@ -460,17 +522,14 @@ async fn discover(
 /// URL. With Directory off, that request is a normal lookup and does not
 /// mention Directory.
 async fn from_directory(app: Arc<App>, input: String, stored: index::StoredCatalog) -> Report {
-    // Scan reports ride on the same record as the catalog. They are read with
-    // the document so a slow Directory does not add a second wait. A failed
-    // read is an empty list, and the page then shows no scan.
+    // The scans are read with the document, so a slow Directory does not add a
+    // second wait. A failed read is an empty list, and the page shows no scan.
     let (pulled, scans) = match &app.directory {
-        Some(client) => {
-            tokio::join!(
-                directory::pull_catalog(client, &stored.cid),
-                directory::pull_entry_scans(client, &stored.cid),
-            )
-        }
-        None => (Err(directory::PullFailure::Unavailable), Vec::new()),
+        Some(dir) => tokio::join!(dir.catalog(&stored.cid), dir.scans(&stored.cid)),
+        None => (
+            Err(directory::PullFailure::Unavailable),
+            directory::Scans::default(),
+        ),
     };
     match pulled {
         Ok(bytes) => {
@@ -509,7 +568,7 @@ async fn http_fallback(
     input: String,
     stored: index::StoredCatalog,
     reason: &str,
-    scans: Vec<directory::EntryScan>,
+    scans: directory::Scans,
 ) -> Report {
     let target = http_input(stored.catalog_url.as_deref(), &input);
     let configured = app.directory_configured;
@@ -540,7 +599,7 @@ async fn directory_found(
     input: String,
     catalog_url: Option<&str>,
     bytes: Vec<u8>,
-    scans: Vec<directory::EntryScan>,
+    scans: directory::Scans,
 ) -> Report {
     let url = catalog_base(catalog_url);
     let shown = input.clone();
@@ -965,13 +1024,13 @@ async fn inspect_entry(
 }
 
 fn run(fetcher: &dyn Fetcher, input: &str) -> (Report, Option<Vec<u8>>) {
-    run_scanned(fetcher, input, &[])
+    run_scanned(fetcher, input, &directory::Scans::default())
 }
 
 fn run_scanned(
     fetcher: &dyn Fetcher,
     input: &str,
-    scans: &[directory::EntryScan],
+    scans: &directory::Scans,
 ) -> (Report, Option<Vec<u8>>) {
     run_with(fetcher, input, scans, find_catalog)
 }
@@ -979,7 +1038,7 @@ fn run_scanned(
 fn run_with(
     fetcher: &dyn Fetcher,
     input: &str,
-    scans: &[directory::EntryScan],
+    scans: &directory::Scans,
     find: fn(&dyn Fetcher, &str) -> Result<Discovery, Error>,
 ) -> (Report, Option<Vec<u8>>) {
     let tracing = Tracing::new(fetcher);
@@ -1063,7 +1122,7 @@ fn found_report(
     found: Discovery,
     trace: Vec<Hop>,
     fetcher: &dyn Fetcher,
-    scans: &[directory::EntryScan],
+    scans: &directory::Scans,
 ) -> Report {
     let served = trace
         .iter()
@@ -1099,7 +1158,7 @@ fn directory_report(
     input: &str,
     url: Option<&str>,
     bytes: &[u8],
-    scans: &[directory::EntryScan],
+    scans: &directory::Scans,
 ) -> Report {
     let catalog = match ai_catalog::parse_slice(bytes) {
         Ok(catalog) => catalog,
@@ -1150,7 +1209,7 @@ fn checked_report(
     catalog: &AiCatalog,
     bytes: &[u8],
     fetcher: &dyn Fetcher,
-    scans: &[directory::EntryScan],
+    scans: &directory::Scans,
 ) -> Report {
     let mut options = Options::default();
     if let Some(url) = &shown.url {
@@ -1177,7 +1236,9 @@ fn checked_report(
             publisher_endorsed: false,
             manifests: Vec::new(),
             artifact: None,
-            scan: directory::scan_for(&e.identifier, e.version.as_deref(), scans),
+            scan: directory::scan_for(&e.identifier, e.version.as_deref(), &scans.entries),
+            scan_via: None,
+            version: e.version.clone(),
         })
         .collect();
     if let Some(verification) = &verification {
@@ -1632,6 +1693,24 @@ mod tests {
     }
 
     #[test]
+    fn a_catalog_is_found_by_the_address_a_page_links() {
+        let index = Index::load("");
+        index.upsert(Record {
+            cid: Some("bafystored".into()),
+            ..Record::new("https://example.com/catalogs/pages/2.json")
+        });
+        let stored = index
+            .stored("https://example.com/catalogs/pages/2.json")
+            .unwrap();
+        assert_eq!(stored.cid, "bafystored");
+        assert!(
+            index
+                .stored("https://EXAMPLE.com:443/catalogs/pages/2.json")
+                .is_some()
+        );
+    }
+
+    #[test]
     fn configured_seeds_replace_the_built_in_ones() {
         assert_eq!(
             seeds(Some("https://registry.test, https://acme.test")),
@@ -1774,7 +1853,7 @@ mod tests {
             "example.com",
             Some("https://example.com/.well-known/ai-catalog.json"),
             bytes,
-            &[],
+            &directory::Scans::default(),
         );
 
         assert!(report.found);
@@ -1787,9 +1866,15 @@ mod tests {
         assert!(report.trace.is_empty());
         assert_eq!(report.host.as_deref(), Some("Example"));
         assert!(
-            directory_report(&Refuse, "example.com", None, b"[]", &[])
-                .outcome
-                .contains("not an AI Catalog")
+            directory_report(
+                &Refuse,
+                "example.com",
+                None,
+                b"[]",
+                &directory::Scans::default()
+            )
+            .outcome
+            .contains("not an AI Catalog")
         );
     }
 
@@ -1799,15 +1884,20 @@ mod tests {
             {"identifier":"urn:air:example.com:one","type":"application/mcp-server-card+json","url":"https://example.com/one","version":"1"},
             {"identifier":"urn:air:example.com:two","type":"application/mcp-server-card+json","url":"https://example.com/two"}
         ]}"#;
-        let scans = [directory::EntryScan {
-            identifier: "urn:air:example.com:one".into(),
-            version: "1".into(),
-            scanner: "MCP",
-            status: "completed",
-            safe: false,
-            severity: "high",
-            findings: 2,
-        }];
+        let scans = directory::Scans {
+            entries: vec![directory::EntryScan {
+                identifier: "urn:air:example.com:one".into(),
+                version: "1".into(),
+                digest: String::new(),
+                scanner: "MCP",
+                status: "completed",
+                safe: false,
+                severity: "high",
+                findings: 2,
+                details: Vec::new(),
+                scanned_at: String::new(),
+            }],
+        };
         let report = directory_report(&Refuse, "example.com", None, bytes, &scans);
 
         let scan = report.entries[0].scan.as_ref().unwrap();

@@ -223,15 +223,20 @@ impl Index {
     ///
     /// `None` when this catalog was not imported. `url` is the address the catalog
     /// was served from, when that address is still known.
+    /// A URL is also matched as the URL parser writes it, so a sub-catalog is
+    /// found by the address its catalog's page links.
     pub fn stored(&self, query: &str) -> Option<StoredCatalog> {
         let query = query.trim();
+        let parsed = url::Url::parse(query).map(String::from).ok();
+        let same = |text: &str| {
+            same_input(text, query) || parsed.as_deref().is_some_and(|p| same_input(text, p))
+        };
         self.lock().iter().find_map(|r| {
             let cid = r.cid.clone()?;
-            let matches = r.input.eq_ignore_ascii_case(query)
-                || r.catalog_url
-                    .as_deref()
-                    .is_some_and(|url| url.eq_ignore_ascii_case(query));
-            matches.then_some(StoredCatalog {
+            if !(same(&r.input) || r.catalog_url.as_deref().is_some_and(same)) {
+                return None;
+            }
+            Some(StoredCatalog {
                 cid,
                 catalog_url: r.catalog_url.clone(),
             })
@@ -246,6 +251,17 @@ impl Index {
             .filter_map(|r| {
                 let url = r.catalog_url.clone()?;
                 Some((r.host.clone().unwrap_or_else(|| r.input.clone()), url))
+            })
+            .collect()
+    }
+
+    /// Each catalog Directory holds: its host (or input), and its CID.
+    pub fn stored_catalogs(&self) -> Vec<(String, String)> {
+        self.lock()
+            .iter()
+            .filter_map(|r| {
+                let label = r.host.clone().unwrap_or_else(|| r.input.clone());
+                r.cid.clone().map(|cid| (label, cid))
             })
             .collect()
     }
