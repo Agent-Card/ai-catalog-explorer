@@ -9,6 +9,7 @@ A small web app for the [AI Catalog](https://github.com/Agent-Card/ai-catalog) s
 - **Index** (`/catalogs`): a searchable list of known catalogs with their level, how they were found and the kinds of entries they list. Anyone can add a domain. The index keeps only a summary and a link, never the catalog itself, and re-checks each catalog daily.
 - **A2A Inspector**: An A2A card entry offers, under Inspect, a ready-to-copy command to test it in the [A2A Inspector](https://github.com/a2aproject/a2a-inspector). The explorer does not run the inspector.
 - **MCP Inspector**: an MCP server card with a network remote offers, under Inspect, a ready-to-copy command to test the server in the [MCP Inspector](https://github.com/modelcontextprotocol/inspector).
+- **Well-known** (`/.well-known/ai-catalog.json`): the explorer's own AI Catalog, linking every catalog it found. Every page points to it.
 
 ## Run
 
@@ -20,7 +21,7 @@ cargo run --release        # http://127.0.0.1:8080
 | --- | --- | --- |
 | `BIND` | `127.0.0.1:8080` | Address to listen on. |
 | `INDEX_FILE` | `index.json` | Where the index is stored, relative to the current directory. |
-| `HOST_CATALOG_URL` | unset | The host's own catalog, as a path such as `/.well-known/ai-catalog.json` or an `https` URL. When set, every page points to it with a `Link` header and a `<link rel="ai-catalog">` element, which agents check before the well-known URI. |
+| `HOST_CATALOG_URL` | `/.well-known/ai-catalog.json` | The catalog every page points to with a `Link` header and a `<link rel="ai-catalog">` element, which agents check before the well-known URI: a path on this host or an `https` URL. By default, the explorer's own catalog. |
 | `DIRCTL_PATH` | unset | `dirctl` executable, v1.9.3 or newer. Catalogs are imported only when this is set. A bare name is resolved on `PATH`. v1.9.2 and older are refused. |
 | `DIRECTORY_CLIENT_SERVER_ADDRESS` | unset | Directory server. Discover reads a catalog from here when this is set and the index record has a CID, and shows that record's security scan on each entry. Other `DIRECTORY_CLIENT_*` settings belong to the Dir SDK, including authentication. |
 | `EXTRACTOR_DIR` | unset | The OASF extractor `dirctl import` enriches with, as `dirctl init` provisions it (`~/.agntcy/oasf-sdk/extractor`). Unset, `dirctl` uses the one saved in its own config. |

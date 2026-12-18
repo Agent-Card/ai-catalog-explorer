@@ -201,6 +201,18 @@ impl Index {
         })
     }
 
+    /// Each catalog the index found: its host (or input), and the address it was served from.
+    pub fn found_catalogs(&self) -> Vec<(String, String)> {
+        self.lock()
+            .iter()
+            .filter(|r| r.status == "ok")
+            .filter_map(|r| {
+                let url = r.catalog_url.clone()?;
+                Some((r.host.clone().unwrap_or_else(|| r.input.clone()), url))
+            })
+            .collect()
+    }
+
     /// Where the fetched catalog document for `input` is stored.
     ///
     /// `None` when the index itself is not stored in a file.
@@ -324,6 +336,9 @@ fn rank(rating: &str) -> u8 {
         _ => 4,
     }
 }
+
+/// The type of an entry that is a sub-catalog.
+pub const CATALOG_TYPE: &str = "application/ai-catalog+json";
 
 fn stats(records: &[Record]) -> Stats {
     let mut levels = BTreeMap::new();
