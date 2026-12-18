@@ -12,12 +12,14 @@
 //! answer, or has no record for the CID, the catalog is requested from its URL
 //! instead; when the scans cannot be read, nothing is added.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::time::Duration;
 
 use serde::Serialize;
 use url::Url;
+
+use crate::index::{self, Item};
 
 /// Same ceiling as an HTTP catalog body.
 const MAX_CATALOG_BYTES: usize = 10 * 1024 * 1024;
@@ -454,6 +456,75 @@ fn finding_key(message: &str) -> String {
     key
 }
 
+/// What the catalogs page shows for one catalog: its entries' scans, rolled up.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct CatalogScan {
+    /// Entries with a verdict.
+    pub scanned: u32,
+    /// Of those, the entries that are not safe.
+    pub unsafe_entries: u32,
+    /// The highest severity among the entries with a verdict.
+    pub severity: String,
+    /// Entries whose scans could not run.
+    pub failed: u32,
+    /// The catalog's own artifact entries Directory has no verdict on.
+    pub unscanned: u32,
+}
+
+/// The entry scans of one catalog, rolled up as [`scan_for`] shows each entry:
+/// those of its entries, and of the entries of the sub-catalogs it links,
+/// which Directory scans with it. A sub-catalog's own entry, the verdict on
+/// what it lists, is not counted again. `items` are the catalog's entries.
+/// `None` when no entry was scanned.
+pub fn catalog_scan(scans: &Scans, items: &[Item]) -> Option<CatalogScan> {
+    let rollups: Vec<&str> = items
+        .iter()
+        .filter(|i| i.entry_type == index::CATALOG_TYPE)
+        .map(|i| i.identifier.as_str())
+        .collect();
+    let mut keys: Vec<(&str, &str)> = scans
+        .entries
+        .iter()
+        .filter(|scan| !rollups.contains(&scan.identifier.as_str()))
+        .map(|scan| (scan.identifier.as_str(), scan.version.as_str()))
+        .collect();
+    keys.sort_unstable();
+    keys.dedup();
+    let mut summary = CatalogScan {
+        scanned: 0,
+        unsafe_entries: 0,
+        severity: "none".to_string(),
+        failed: 0,
+        unscanned: 0,
+    };
+    let artifacts: BTreeSet<&str> = items
+        .iter()
+        .filter(|i| i.entry_type != index::CATALOG_TYPE)
+        .map(|i| i.identifier.as_str())
+        .collect();
+    summary.unscanned = artifacts
+        .iter()
+        .filter(|id| !scans.entries.iter().any(|scan| scan.identifier == **id))
+        .count()
+        .try_into()
+        .unwrap_or(u32::MAX);
+    for (identifier, version) in keys {
+        let Some(view) = scan_for(identifier, Some(version), &scans.entries) else {
+            continue;
+        };
+        if view.status == "failed" {
+            summary.failed += 1;
+            continue;
+        }
+        summary.scanned += 1;
+        summary.unsafe_entries += u32::from(!view.safe);
+        if severity_rank(&view.severity) > severity_rank(&summary.severity) {
+            summary.severity = view.severity;
+        }
+    }
+    (summary.scanned + summary.failed > 0).then_some(summary)
+}
+
 /// Combines every verdict from one scanner, then those scanners into one entry.
 ///
 /// `safe` starts true so the first real verdict can clear it. A scanner that
@@ -658,6 +729,75 @@ mod tests {
                 .entries
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn a_catalog_scan_counts_its_sub_catalogs_entries_once() {
+        let entry = |id: &str, safe: bool, severity: &str| json!({"identifier": id, "status": "completed", "isSafe": safe, "maxSeverity": severity});
+        let item = |id: &str, entry_type: &str| Item {
+            identifier: id.into(),
+            name: None,
+            entry_type: entry_type.into(),
+            endorsed: false,
+        };
+        // Directory scans a sub-catalog's entries with the catalog, and gives the
+        // sub-catalog's entry the verdict on them.
+        let scans = scans_from_agent(&agent(json!([{
+            "scannerType": "SKILL",
+            "entries": [
+                entry("urn:a:own", true, "INFO"),
+                entry("urn:a:tools", false, "HIGH"),
+                entry("urn:a:sub-safe", true, "NONE"),
+                entry("urn:a:sub-unsafe", false, "HIGH"),
+            ]
+        }])));
+        let items = [
+            item("urn:a:own", "application/agent-skills+md"),
+            item("urn:a:local", "application/mcp-server+json"),
+            item("urn:a:tools", index::CATALOG_TYPE),
+        ];
+
+        assert_eq!(
+            catalog_scan(&scans, &items),
+            Some(CatalogScan {
+                scanned: 3,
+                unsafe_entries: 1,
+                severity: "high".to_string(),
+                failed: 0,
+                unscanned: 1,
+            })
+        );
+    }
+
+    #[test]
+    fn a_catalog_scan_rolls_up_its_entries() {
+        let entry = |id: &str, status: &str, safe: bool, severity: &str| json!({"identifier": id, "status": status, "isSafe": safe, "maxSeverity": severity});
+        let scans = scans_from_agent(&agent(json!([
+            {
+                "scannerType": "SKILL",
+                "entries": [
+                    entry("urn:air:example.com:a", "completed", true, "INFO"),
+                    entry("urn:air:example.com:b", "completed", false, "HIGH"),
+                    entry("urn:air:example.com:c", "failed", false, "NONE"),
+                ]
+            },
+            {
+                "scannerType": "MCP",
+                "entries": [entry("urn:air:example.com:a", "completed", false, "MEDIUM")]
+            },
+        ])));
+
+        assert_eq!(
+            catalog_scan(&scans, &[]),
+            Some(CatalogScan {
+                scanned: 2,
+                unsafe_entries: 2,
+                severity: "high".to_string(),
+                failed: 1,
+                unscanned: 0,
+            })
+        );
+        assert_eq!(catalog_scan(&Scans::default(), &[]), None);
     }
 
     #[test]

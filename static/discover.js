@@ -72,6 +72,39 @@ function reasonOf(report) {
   return "Valid, but no entry has a verified publisher endorsement.";
 }
 
+// The catalog's signature and endorsements, then what the index adds for a catalog
+// it holds: the sub-catalogs it links, and Directory's scan of its entries and
+// theirs, rolled up as on the catalogs page.
+function showSummary(report) {
+  const box = $("summary");
+  box.replaceChildren();
+  box.hidden = !report.trust;
+  if (!report.trust) return;
+  const signature = report.trust.catalog_signature;
+  if (!signature) add(box, "span", "Not signed", "pill none");
+  else {
+    const ok = signature.status === "verified";
+    add(box, "span", ok ? "Signature verified" : "Signature " + signature.status, "pill " + (ok ? "ok" : "bad")).title = signature.reason || "";
+  }
+  const n = report.entries.length;
+  const endorsed = report.entries.filter((e) => e.publisher_endorsed).length;
+  add(box, "span", endorsed + " of " + n + (n === 1 ? " entry" : " entries") + " endorsed", "pill " + (n && endorsed === n ? "ok" : "none"));
+  const summary = report.summary;
+  if (!summary) return;
+  const subCatalogs = summary.sub_catalogs || 0;
+  if (subCatalogs) add(box, "span", subCatalogs + (subCatalogs === 1 ? " sub-catalog" : " sub-catalogs"), "pill none");
+  if (summary.scan) scanSummary(box, summary.scan, subCatalogs);
+}
+
+// Same pills as the catalogs page.
+function scanSummary(parent, scan, subCatalogs) {
+  const severity = scan.severity && scan.severity !== "none" ? " · " + scan.severity : "";
+  const [text, tone] = scan.unsafe_entries > 0 ? ["Scan: " + scan.unsafe_entries + " of " + scan.scanned + " unsafe" + severity, "bad"] : scan.scanned > 0 ? ["Scan: " + scan.scanned + " safe", "ok"] : ["Scan: no verdict", "none"];
+  add(parent, "span", text, "pill " + tone).title = scan.scanned + " entries scanned by Directory" + (subCatalogs ? ", in this catalog and its sub-catalogs" : "") + (scan.failed ? ", " + scan.failed + " could not be scanned" : "");
+  const unscanned = scan.unscanned || 0;
+  if (unscanned > 0) add(parent, "span", unscanned + " not scanned", "pill none").title = "Directory has no verdict for these entries: not scanned yet, or nothing to scan, such as a local MCP server with no endpoint.";
+}
+
 function showVerdict(report) {
   const box = $("verdict");
   box.hidden = false;
@@ -93,6 +126,7 @@ function showVerdict(report) {
   $("level").textContent = trust ? trust.level : "found";
   $("reason").textContent = trust ? reasonOf(report) : report.outcome;
   $("meaning").textContent = trust ? MEANING[trust.level] : "";
+  showSummary(report);
   if (!trust) return;
   for (const issue of trust.errors) add(hints, "li", issue.message + (issue.path ? " (" + issue.path + ")" : ""), "problem");
   for (const issue of trust.warnings) add(hints, "li", issue.message);
