@@ -108,6 +108,30 @@ impl Pages {
     }
 }
 
+/// Where the explorer serves its own AI Catalog.
+const OWN_CATALOG_PATH: &str = "/.well-known/ai-catalog.json";
+
+/// The explorer's own AI Catalog: each catalog the index found, as an entry that links it.
+fn own_catalog(index: &Index) -> serde_json::Value {
+    let entries: Vec<serde_json::Value> = index
+        .found_catalogs()
+        .into_iter()
+        .map(|(name, url)| {
+            serde_json::json!({
+                "identifier": url,
+                "displayName": name,
+                "type": index::CATALOG_TYPE,
+                "url": url,
+            })
+        })
+        .collect();
+    serde_json::json!({
+        "specVersion": "0.9",
+        "host": { "displayName": "AI Catalog Explorer" },
+        "entries": entries,
+    })
+}
+
 /// `HOST_CATALOG_URL`, if set: a path on this host or an `https` URL that is safe to put
 /// in a header and an attribute.
 fn host_catalog_url(value: Option<&str>) -> Result<Option<&str>, String> {
@@ -236,9 +260,11 @@ impl From<&Diagnostic> for Issue {
 fn main() {
     let fetcher = Guarded::new().expect("cannot create the HTTP client");
     let index = Index::load(std::env::var("INDEX_FILE").unwrap_or_else(|_| "index.json".into()));
-    let host_catalog = std::env::var("HOST_CATALOG_URL").ok();
-    let pages =
-        Pages::new(host_catalog_url(host_catalog.as_deref()).unwrap_or_else(|e| panic!("{e}")));
+    // Unset, the pages point to the explorer's own catalog.
+    let host_catalog =
+        std::env::var("HOST_CATALOG_URL").unwrap_or_else(|_| OWN_CATALOG_PATH.to_string());
+    let pages = Pages::new(host_catalog_url(Some(&host_catalog)).unwrap_or_else(|e| panic!("{e}")));
+
     tokio::runtime::Runtime::new()
         .expect("cannot start the runtime")
         .block_on(async move {
@@ -320,6 +346,18 @@ async fn serve(app: Arc<App>) {
                         (header::CACHE_CONTROL, "no-cache"),
                     ],
                     LOGO,
+                )
+            }),
+        )
+        .route(
+            OWN_CATALOG_PATH,
+            get(|State(app): State<Arc<App>>| async move {
+                (
+                    [
+                        (header::CONTENT_TYPE, "application/ai-catalog+json"),
+                        (header::ACCESS_CONTROL_ALLOW_ORIGIN, "*"),
+                    ],
+                    own_catalog(&app.index).to_string(),
                 )
             }),
         )
@@ -1040,7 +1078,6 @@ fn checked_report(
     if let Some(url) = &shown.url {
         options = options.with_base_url(url.clone());
     }
-    let hints = hints(catalog, shown.url.as_deref(), shown.content_type);
     let (raw, raw_truncated) = excerpt(bytes);
     let evidence = Evidence::new(fetcher, MAX_EVIDENCE_FETCHES);
     let verification = verify(bytes, &options, &evidence).ok();
@@ -1084,6 +1121,8 @@ fn checked_report(
             }
         }
     }
+    let endorsed: Vec<bool> = entries.iter().map(|e| e.publisher_endorsed).collect();
+    let hints = hints(catalog, shown.url.as_deref(), shown.content_type, &endorsed);
     Report {
         found: true,
         outcome: shown.outcome,
@@ -1111,8 +1150,14 @@ fn trust_view(v: &Verification) -> TrustView {
     }
 }
 
-/// Legal but probably unintended things in the catalog.
-fn hints(catalog: &AiCatalog, url: Option<&str>, media_type: Option<&str>) -> Vec<String> {
+/// Legal but probably unintended things in the catalog. `endorsed[i]` says whether its
+/// publisher endorses entry i.
+fn hints(
+    catalog: &AiCatalog,
+    url: Option<&str>,
+    media_type: Option<&str>,
+    endorsed: &[bool],
+) -> Vec<String> {
     let mut hints = Vec::new();
     if catalog.host.is_none() {
         hints.push("No host, so the catalog stays at Minimal.".into());
@@ -1153,7 +1198,7 @@ fn hints(catalog: &AiCatalog, url: Option<&str>, media_type: Option<&str>) -> Ve
     }
     hints.extend(data_hints(catalog));
     if let Some(url) = url {
-        hints.extend(trust_hints(catalog, url, media_type));
+        hints.extend(trust_hints(catalog, url, media_type, endorsed));
     }
     hints
 }
@@ -1217,7 +1262,13 @@ fn expected_data(entry_type: &str, data: &serde_json::Value) -> Option<&'static 
 }
 
 /// What stands between the catalog and the Trusted level, for things the specification allows.
-fn trust_hints(catalog: &AiCatalog, url: &str, media_type: Option<&str>) -> Vec<String> {
+/// An entry of another publisher that this publisher endorses blocks nothing.
+fn trust_hints(
+    catalog: &AiCatalog,
+    url: &str,
+    media_type: Option<&str>,
+    endorsed: &[bool],
+) -> Vec<String> {
     let mut hints = Vec::new();
     let domain = url::Url::parse(url)
         .ok()
@@ -1226,11 +1277,11 @@ fn trust_hints(catalog: &AiCatalog, url: &str, media_type: Option<&str>) -> Vec<
     let total = catalog.entries.len();
     let mut foreign: Vec<&str> = Vec::new();
     let mut not_urn: Vec<&str> = Vec::new();
-    for entry in &catalog.entries {
+    for (i, entry) in catalog.entries.iter().enumerate() {
         match entry.identifier.strip_prefix("urn:air:") {
             Some(rest) => {
                 let publisher = rest.split(':').next().unwrap_or_default();
-                if publisher != domain {
+                if publisher != domain && !endorsed.get(i).copied().unwrap_or(false) {
                     foreign.push(&entry.identifier);
                 }
             }
@@ -1301,6 +1352,7 @@ mod tests {
             &catalog,
             Some("https://dir.example/.well-known/ai-catalog.json"),
             Some("application/json; charset=utf-8"),
+            &[],
         );
 
         assert_eq!(hints.len(), 4, "{hints:?}");
@@ -1321,9 +1373,30 @@ mod tests {
             hints(
                 &catalog,
                 Some("https://example.com/.well-known/ai-catalog.json"),
-                Some("application/ai-catalog+json")
+                Some("application/ai-catalog+json"),
+                &[]
             )
             .is_empty()
+        );
+    }
+
+    #[test]
+    fn entries_their_own_publisher_endorses_need_no_hint() {
+        // Directory serving Acme's signed catalog: acme.test entries at registry.test.
+        let catalog = parsed(
+            r#"{"specVersion":"0.9","host":{"displayName":"Acme","identifier":"did:web:acme.test"},"entries":[
+                {"identifier":"urn:air:acme.test:a:skill","type":"application/agent-skills+md","url":"https://acme.test/a","digest":"sha256:00"},
+                {"identifier":"urn:air:acme.test:b:skill","type":"application/agent-skills+md","url":"https://acme.test/b","digest":"sha256:01"}]}"#,
+        );
+        let url = Some("https://registry.test/v1/agents/x/export?format=ai-catalog");
+        let ct = Some("application/ai-catalog+json");
+
+        assert!(hints(&catalog, url, ct, &[true, true]).is_empty());
+        assert_eq!(
+            hints(&catalog, url, ct, &[true, false]),
+            [
+                "1 of 2 entries name a publisher other than registry.test (for example urn:air:acme.test:b:skill). That is allowed, but to be Trusted each publisher must sign its own entries."
+            ]
         );
     }
 
@@ -1337,7 +1410,7 @@ mod tests {
         );
 
         assert_eq!(
-            hints(&catalog, None, None),
+            hints(&catalog, None, None, &[]),
             [
                 "2 of 3 entries carry members the specification does not define: cid, trustManifest. Consumers ignore them. Spec 0.9 replaced trustManifest with trustManifests, which is a list."
             ]
@@ -1357,13 +1430,13 @@ mod tests {
         );
 
         assert_eq!(
-            hints(&one, None, None),
+            hints(&one, None, None, &[]),
             [
                 "The entry carries members the specification does not define: cid. Consumers ignore them."
             ]
         );
         assert_eq!(
-            hints(&all, None, None),
+            hints(&all, None, None, &[]),
             [
                 "All 2 entries carry members the specification does not define: cid. Consumers ignore them."
             ]
@@ -1388,7 +1461,7 @@ mod tests {
         );
 
         assert_eq!(
-            hints(&catalog, None, None),
+            hints(&catalog, None, None, &[]),
             [
                 "2 of 11 entries, for example mcp-1, are typed application/mcp-server-card+json but their inline data isn't an MCP Server Card ($schema, name, version and description), so clients can't use it.",
                 "1 of 11 entries, a2a-1, is typed application/a2a-agent-card+json but its inline data isn't an A2A Agent Card (supportedInterfaces for 1.0, url for 0.3), so clients can't use it.",
@@ -1457,6 +1530,27 @@ mod tests {
             now,
             REFRESH_AFTER
         ));
+    }
+
+    #[test]
+    fn the_explorer_serves_its_own_catalog_of_the_catalogs_it_found() {
+        let index = Index::load("");
+        index.upsert(Record {
+            status: "ok".into(),
+            host: Some("Acme".into()),
+            catalog_url: Some("https://acme.example/.well-known/ai-catalog.json".into()),
+            ..Record::new("acme.example")
+        });
+        index.upsert(Record::new("missing.example"));
+
+        let document = own_catalog(&index).to_string();
+        let catalog = ai_catalog::parse_slice(document.as_bytes()).unwrap();
+        assert!(validate(&catalog).is_valid);
+        assert_eq!(catalog.entries.len(), 1);
+        assert_eq!(
+            catalog.entries[0].url.as_deref(),
+            Some("https://acme.example/.well-known/ai-catalog.json")
+        );
     }
 
     #[test]
