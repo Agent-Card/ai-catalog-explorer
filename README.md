@@ -23,6 +23,12 @@ cargo run --release        # http://127.0.0.1:8080
 | `HOST_CATALOG_URL` | unset | The host's own catalog, as a path such as `/.well-known/ai-catalog.json` or an `https` URL. When set, every page points to it with a `Link` header and a `<link rel="ai-catalog">` element, which agents check before the well-known URI. |
 | `DIRCTL_PATH` | unset | `dirctl` executable, v1.9.3 or newer. Catalogs are imported only when this is set. A bare name is resolved on `PATH`. v1.9.2 and older are refused. |
 | `DIRECTORY_CLIENT_SERVER_ADDRESS` | unset | Directory server. Discover reads a catalog from here when this is set and the index record has a CID, and shows that record's security scan on each entry. Other `DIRECTORY_CLIENT_*` settings belong to the Dir SDK, including authentication. |
+| `EXTRACTOR_DIR` | unset | The OASF extractor `dirctl import` enriches with, as `dirctl init` provisions it (`~/.agntcy/oasf-sdk/extractor`). Unset, `dirctl` uses the one saved in its own config. |
+| `EXPLORER_CRAWL_SECONDS` | `3600` | Pause between two passes of the crawler. |
+| `EXPLORER_REFRESH_SECONDS` | `86400` | How old a found catalog's last check may get before the crawler checks and imports it again. A catalog that was not found is retried after an hour, or after this if it is shorter. |
+| `EXPLORER_SEEDS` | built-in list | The catalogs checked on every pass, comma or space separated, instead of the built-in seed list (`data/seeds.txt`). Catalogs added on the Index page are checked too. |
+| `EXPLORER_ALLOW_PRIVATE` | unset | For local development only. `true` allows private, loopback and link-local addresses and any port, also after DNS resolution and redirects. |
+| `EXPLORER_ALLOW_HTTP` | unset | For local development only. `true` allows plain `http`: an `http://` address is requested as given, and a bare host with no https catalog is tried over http. |
 
 The index starts from the domains in [`data/seeds.txt`](data/seeds.txt), which are compiled into the binary, plus every catalog added through the page. Delete `index.json` to start again from the seeds.
 
@@ -33,11 +39,26 @@ docker build -t ai-catalog-explorer .
 docker run --read-only -v ai-catalog-explorer:/data -p 8080:8080 ai-catalog-explorer
 ```
 
-Images for `linux/amd64` and `linux/arm64` are published to `ghcr.io/agntcy/ai-catalog-explorer`: `vX.Y.Z` for a release tag, `main` and `sha-<commit>` for the default branch. The image runs as a non-root user (UID 65532), listens on `0.0.0.0:8080` and keeps the index in `/data/index.json`. Mount a volume on `/data` to keep it across restarts. The image does not include `dirctl`, so catalogs are not imported unless you add it and set `DIRCTL_PATH`. The process stops on `SIGTERM`, after the requests in progress finish.
+Images for `linux/amd64` and `linux/arm64` are published to `ghcr.io/agntcy/ai-catalog-explorer`: `vX.Y.Z` for a release tag, `main` and `sha-<commit>` for the default branch. The image runs as a non-root user (UID 65532), listens on `0.0.0.0:8080` and keeps the index in `/data/index.json`. Mount a volume on `/data` to keep it across restarts. The process stops on `SIGTERM`, after the requests in progress finish.
+
+The image does not include `dirctl`, so catalogs are not imported into Directory unless you mount one. With a Linux `dirctl` on your `PATH` and the extractor `dirctl init` provisioned:
+
+```sh
+mkdir -p explorer-data
+docker run --read-only --user "$(id -u):$(id -g)" -v "$PWD/explorer-data":/data -p 8080:8080 \
+  -v "$(command -v dirctl)":/usr/local/bin/dirctl:ro -e DIRCTL_PATH=/usr/local/bin/dirctl \
+  -v ~/.agntcy/oasf-sdk/extractor:/extractor:ro -e EXTRACTOR_DIR=/extractor \
+  -e DIRECTORY_CLIENT_SERVER_ADDRESS=dir.example.com:8888 \
+  ghcr.io/agntcy/ai-catalog-explorer:main
+```
+
+It runs as you because `dirctl init` writes the extractor readable by its owner only, so the data directory is yours too. `dirctl` keeps its state in `/data`, the image's `HOME`.
+
+For a Directory on this machine, use `--network host -e BIND=127.0.0.1:8080` instead of `-p 8080:8080`, with the Directory's local addresses. `just dev` runs the image that way next to a local Directory (see [CONTRIBUTING.md](CONTRIBUTING.md)).
 
 ## Safety
 
-Requests are limited to public `https` hosts on port 443. Private, loopback and link-local addresses are refused, including after DNS resolution and redirects. Concurrent requests and the number of fetches per lookup are capped, fetched content is shown as text, and the content security policy blocks inline scripts.
+Requests are limited to public `https` hosts on port 443. Private, loopback and link-local addresses are refused, including after DNS resolution and redirects. `EXPLORER_ALLOW_PRIVATE` and `EXPLORER_ALLOW_HTTP` lift these limits for local development: leave them off anywhere else. Concurrent requests and the number of fetches per lookup are capped, fetched content is shown as text, and the content security policy blocks inline scripts.
 
 The index is a small JSON file store with no per-submitter rate limit and no way to remove a catalog, so the app is not ready to be hosted publicly.
 
@@ -54,3 +75,5 @@ cargo test
 ```
 
 The pages and scripts in `static/` are embedded in the binary, so rebuild and hard-reload the browser to see a change.
+
+To run the explorer with Directory as its backend on localhost, see [CONTRIBUTING.md](CONTRIBUTING.md#local-stack-with-directory).

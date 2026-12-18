@@ -161,12 +161,33 @@ fn is_runnable(path: &Path) -> bool {
 /// Without `--config`, `dirctl` loads `~/.agntcy/dir/import.config.yaml` or its
 /// built-in LLM enricher. Both require the `dir-mcp` binary, and that binary
 /// is not part of this import. Extractor enrichment uses the assets from
-/// `dirctl init` instead.
-const EXTRACTOR_CONFIG: &str = "\
-type: ai-catalog
-enricher:
-  extractor: {}
-";
+/// `dirctl init` instead: those `EXTRACTOR_DIR` names, or else those saved in
+/// `dirctl`'s own config.
+fn import_config() -> String {
+    import_config_for(std::env::var("EXTRACTOR_DIR").unwrap_or_default().trim())
+}
+
+/// The importer config for the extractor at `dir`, such as a mounted
+/// `~/.agntcy/oasf-sdk/extractor`. Its manifest names the OASF server the assets
+/// came from, which `dirctl` requires. An empty `dir` defers to `dirctl`'s config.
+fn import_config_for(dir: &str) -> String {
+    let mut config = String::from("type: ai-catalog\nenricher:\n  extractor:");
+    if dir.is_empty() {
+        config.push_str(" {}\n");
+        return config;
+    }
+    // JSON strings are YAML strings, quoted and escaped.
+    let quote = |text: &str| serde_json::Value::from(text).to_string();
+    config.push_str(&format!("\n    asset_dir: {}\n", quote(dir)));
+    let manifest = std::fs::read(Path::new(dir).join("manifest.json")).unwrap_or_default();
+    if let Some(url) = serde_json::from_slice::<serde_json::Value>(&manifest)
+        .ok()
+        .and_then(|manifest| manifest["oasf_url"].as_str().map(String::from))
+    {
+        config.push_str(&format!("    oasf_url: {}\n", quote(&url)));
+    }
+    config
+}
 
 /// One JSONL row from `dirctl import --output jsonl`.
 ///
@@ -190,7 +211,7 @@ struct ImportRow {
 /// means the import failed.
 fn run(bin: &Path, catalog: &Path) -> Result<String, String> {
     let config = catalog.with_extension("import.yaml");
-    std::fs::write(&config, EXTRACTOR_CONFIG)
+    std::fs::write(&config, import_config())
         .map_err(|error| format!("cannot write {}: {error}", config.display()))?;
     let output = Command::new(bin)
         .arg("import")
@@ -336,6 +357,28 @@ mod tests {
             .unwrap();
         assert!(status.success(), "could not write {}", path.display());
         path
+    }
+
+    #[test]
+    fn the_import_uses_the_extractor_in_extractor_dir() {
+        assert_eq!(
+            import_config_for(""),
+            "type: ai-catalog\nenricher:\n  extractor: {}\n"
+        );
+        let dir = scratch();
+        std::fs::write(
+            dir.join("manifest.json"),
+            r#"{"oasf_url":"https://schema.oasf.outshift.com","taxonomy_versions":["1.2.0"]}"#,
+        )
+        .unwrap();
+        let path = dir.to_str().unwrap();
+        assert_eq!(
+            import_config_for(path),
+            format!(
+                "type: ai-catalog\nenricher:\n  extractor:\n    asset_dir: \"{path}\"\n    oasf_url: \"https://schema.oasf.outshift.com\"\n"
+            )
+        );
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

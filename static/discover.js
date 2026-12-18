@@ -101,7 +101,8 @@ function showVerdict(report) {
 
 function resolve(reference, base) {
   try {
-    return new URL(reference, base).href;
+    // A catalog served over http has no base: an absolute reference still resolves.
+    return (base ? new URL(reference, base) : new URL(reference)).href;
   } catch (error) {
     return null;
   }

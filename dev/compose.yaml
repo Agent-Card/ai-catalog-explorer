@@ -1,0 +1,82 @@
+# Copyright AI-Catalog Contributors (https://github.com/Agent-Card/ai-catalog-explorer)
+# Copyright AGNTCY Contributors (https://github.com/agntcy)
+# SPDX-License-Identifier: Apache-2.0
+#
+# A local stack to try the explorer with Directory as its backend. Start it with
+# `just dev`, stop it with `just dev-down`.
+#
+#   explorer   http://localhost:38080   this repository's image, built by `just dev`
+#   Directory  http://localhost:38889   UI, AI Catalog and DIR API (gRPC 127.0.0.1:38888)
+#   OASF       http://localhost:38081   the schema Directory validates records against
+#
+# The explorer imports each catalog it finds into Directory, Directory scans their
+# entries, and the explorer shows those verdicts. Directory and the explorer use the
+# host's network: they reach each other on localhost, and public catalogs through the
+# host's DNS. `just dev` sets its variables: dev/.env.example, then dev/.env.
+name: ai-catalog-explorer-dev
+
+x-user: &user "${HOST_UID:-1000}:${HOST_GID:-1000}"
+x-trust: &trust /etc/ssl/certs/ca-certificates.crt:/etc/ssl/certs/ca-certificates.crt:ro
+x-dirctl: &dirctl ${DIRCTL:?set DIRCTL to a dirctl v1.10 binary}:/opt/bin/dirctl:ro
+
+services:
+  oasf:
+    image: ${OASF_IMAGE:?see dev/.env.example}
+    ports: ["127.0.0.1:38081:8080"]
+    # The server image has no schema: `just dev` sets OASF_SCHEMA_DIR, or downloads one.
+    volumes: ["${OASF_SCHEMA_DIR:?set OASF_SCHEMA_DIR to an OASF schema folder}:/app/schema:ro"]
+    healthcheck:
+      test: [CMD, wget, -qO-, http://127.0.0.1:8080/api/version]
+      interval: 2s
+      retries: 60
+
+  directory: # `dirctl daemon start`: the Directory server and its reconciler, which scans
+    image: ${DIR_IMAGE:?see dev/.env.example} # any image with the scanners dirctl runs
+    user: *user
+    network_mode: host
+    entrypoint: [/opt/bin/dirctl, daemon, start, --data-dir, /data, --config, /config/daemon.yaml]
+    environment:
+      HOME: /tmp
+      LITELLM_LOCAL_MODEL_COST_MAP: "True"
+      # ALLOW_LOCAL=true: scans also reach catalogs on localhost and over plain http.
+      DIRECTORY_DAEMON_RECONCILER_SCAN_ALLOW_PRIVATE_ENDPOINTS: ${ALLOW_LOCAL:?see dev/.env.example}
+      DIRECTORY_DAEMON_RECONCILER_SCAN_ALLOW_INSECURE_TRANSPORT: ${ALLOW_LOCAL:?see dev/.env.example}
+    volumes:
+      - *trust
+      - *dirctl
+      - ./v1.10-dir.daemon.yaml:/config/daemon.yaml:ro
+      - ./.state/directory:/data
+    depends_on:
+      oasf: { condition: service_healthy }
+    healthcheck:
+      test: [CMD, bash, -c, "echo > /dev/tcp/127.0.0.1/38888"]
+      interval: 2s
+      retries: 60
+
+  explorer: # the explorer's image, run as the README runs it: read-only, as you
+    build:
+      context: ..
+      network: host # crates.io through the host's DNS, like the services below
+    image: ai-catalog-explorer:dev
+    read_only: true
+    user: *user
+    network_mode: host
+    environment:
+      BIND: 127.0.0.1:38080
+      DIRCTL_PATH: /opt/bin/dirctl
+      DIRECTORY_CLIENT_SERVER_ADDRESS: 127.0.0.1:38888
+      EXPLORER_SEEDS: ${EXPLORER_SEEDS:?see dev/.env.example}
+      # ALLOW_LOCAL=true: catalogs on localhost and over plain http too.
+      EXPLORER_ALLOW_PRIVATE: ${ALLOW_LOCAL:?see dev/.env.example}
+      EXPLORER_ALLOW_HTTP: ${ALLOW_LOCAL:?see dev/.env.example}
+      EXPLORER_CRAWL_SECONDS: "30"
+      EXPLORER_REFRESH_SECONDS: "300"
+      # The OASF extractor `dirctl import` enriches with, which `just dev` provisions
+      # from the OASF server above.
+      EXTRACTOR_DIR: /extractor
+    volumes:
+      - *dirctl
+      - ./.state/extractor:/extractor:ro
+      - ./.state/explorer:/data
+    depends_on:
+      directory: { condition: service_healthy }

@@ -9,6 +9,7 @@ mod index;
 mod inspect;
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use ai_catalog::AiCatalog;
 use ai_catalog_discover::{Discovery, Error, Fetcher, discover_with};
@@ -44,9 +45,11 @@ const MAX_CONCURRENT: usize = 8;
 const MAX_EVIDENCE_FETCHES: usize = 12;
 const MAX_RAW_BYTES: usize = 512 * 1024;
 const MAX_DRAFT_BYTES: usize = 256 * 1024;
+/// Defaults of `EXPLORER_REFRESH_SECONDS` and `EXPLORER_CRAWL_SECONDS`.
 const REFRESH_AFTER: u64 = 24 * 60 * 60;
+const CRAWL_PAUSE: u64 = 60 * 60;
+/// A catalog that was not found is checked again this soon, or at the refresh if that is sooner.
 const RETRY_AFTER: u64 = 60 * 60;
-const CRAWL_PAUSE: std::time::Duration = std::time::Duration::from_secs(60 * 60);
 
 struct App {
     fetcher: Guarded,
@@ -527,10 +530,11 @@ fn note_fallback(mut report: Report, reason: &str) -> Report {
     report
 }
 
-/// An https address with a host and no credentials, used to resolve relative references.
+/// An https address with a host and no credentials, used to resolve relative
+/// references. With `EXPLORER_ALLOW_HTTP`, an http address as well.
 fn catalog_base(url: Option<&str>) -> Option<String> {
     let url = url::Url::parse(url?).ok()?;
-    if url.scheme() == "https"
+    if (url.scheme() == "https" || (url.scheme() == "http" && fetch::ALLOW.http))
         && url.host().is_some()
         && url.username().is_empty()
         && url.password().is_none()
@@ -620,13 +624,9 @@ fn crawl(app: &App) {
             None
         }
     };
+    let cadence = Cadence::from_env();
     loop {
-        let mut inputs: Vec<String> = SEEDS
-            .lines()
-            .map(str::trim)
-            .filter(|l| !l.is_empty())
-            .map(String::from)
-            .collect();
+        let mut inputs = seeds(std::env::var("EXPLORER_SEEDS").ok().as_deref());
         for known in app.index.inputs() {
             if !inputs.iter().any(|i| i.eq_ignore_ascii_case(&known)) {
                 inputs.push(known);
@@ -637,10 +637,15 @@ fn crawl(app: &App) {
             // Check it again even when its summary is still inside the refresh
             // window. With import off, the usual refresh window applies.
             let imported = dirctl.is_none() || app.index.cid(&input).is_some();
-            if due_for_check(imported, app.index.checked(&input), index::now()) {
+            if due_for_check(
+                imported,
+                app.index.checked(&input),
+                index::now(),
+                cadence.refresh,
+            ) {
                 let (mut report, mut document) = run(&app.fetcher, &input);
                 if !report.found {
-                    std::thread::sleep(std::time::Duration::from_secs(2));
+                    std::thread::sleep(Duration::from_secs(2));
                     (report, document) = run(&app.fetcher, &input);
                 }
                 let mut record = record_from(&report, &input);
@@ -662,22 +667,69 @@ fn crawl(app: &App) {
                 app.index.upsert(record);
             }
         }
-        std::thread::sleep(CRAWL_PAUSE);
+        std::thread::sleep(cadence.pause);
     }
+}
+
+/// The catalogs the crawler checks on every pass: `EXPLORER_SEEDS`, comma or
+/// space separated, when set, else the built-in list.
+fn seeds(configured: Option<&str>) -> Vec<String> {
+    let list = configured.unwrap_or(SEEDS);
+    list.split(|c: char| c == ',' || c.is_whitespace())
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .collect()
+}
+
+/// How often the crawler runs, read once when it starts.
+struct Cadence {
+    /// `EXPLORER_CRAWL_SECONDS`: the pause between two passes.
+    pause: Duration,
+    /// `EXPLORER_REFRESH_SECONDS`: how old a found catalog's check may get.
+    refresh: u64,
+}
+
+impl Cadence {
+    fn from_env() -> Self {
+        Self {
+            pause: Duration::from_secs(setting("EXPLORER_CRAWL_SECONDS", CRAWL_PAUSE).max(1)),
+            refresh: setting("EXPLORER_REFRESH_SECONDS", REFRESH_AFTER),
+        }
+    }
+}
+
+/// A whole number from the environment. Unset or blank is `default`, and so
+/// is anything else, with a warning.
+fn setting<T: std::str::FromStr + std::fmt::Display + Copy>(name: &str, default: T) -> T {
+    let Ok(value) = std::env::var(name) else {
+        return default;
+    };
+    if value.trim().is_empty() {
+        return default;
+    }
+    value.trim().parse().unwrap_or_else(|_| {
+        eprintln!("warning: {name} is not a whole number, using {default}");
+        default
+    })
 }
 
 /// Whether this input should be fetched and imported.
 ///
 /// `imported` is true when import is off, or when its Directory CID is already
-/// stored. A recent check does not skip a catalog that still has no CID.
-fn due_for_check(imported: bool, checked: Option<(u64, bool)>, now: u64) -> bool {
-    if !imported {
-        return true;
-    }
+/// stored. A recent check does not skip a found catalog that still has no CID.
+/// A catalog that was not found has nothing to import, so it waits for the retry.
+fn due_for_check(imported: bool, checked: Option<(u64, bool)>, now: u64, refresh: u64) -> bool {
     let Some((at, found)) = checked else {
         return true;
     };
-    let limit = if found { REFRESH_AFTER } else { RETRY_AFTER };
+    if found && !imported {
+        return true;
+    }
+    let limit = if found {
+        refresh
+    } else {
+        RETRY_AFTER.min(refresh)
+    };
     now.saturating_sub(at) >= limit
 }
 
@@ -805,8 +857,17 @@ fn run_scanned(
     input: &str,
     scans: &[directory::EntryScan],
 ) -> (Report, Option<Vec<u8>>) {
+    run_with(fetcher, input, scans, find_catalog)
+}
+
+fn run_with(
+    fetcher: &dyn Fetcher,
+    input: &str,
+    scans: &[directory::EntryScan],
+    find: fn(&dyn Fetcher, &str) -> Result<Discovery, Error>,
+) -> (Report, Option<Vec<u8>>) {
     let tracing = Tracing::new(fetcher);
-    let result = discover_with(&tracing, input);
+    let result = find(&tracing, input);
     let mut trace = tracing.into_hops();
     let input = input.trim().to_string();
     match result {
@@ -842,6 +903,24 @@ fn run_scanned(
             },
             None,
         ),
+    }
+}
+
+/// `discover_with` requests only https. With `EXPLORER_ALLOW_HTTP`, an `http://` address
+/// is requested as given, and a bare host that has no https catalog is tried over http.
+fn find_catalog(fetcher: &dyn Fetcher, input: &str) -> Result<Discovery, Error> {
+    let input = input.trim();
+    if !fetch::ALLOW.http {
+        return discover_with(fetcher, input);
+    }
+    if input.starts_with("http://") {
+        return fetch::discover_http(fetcher, input);
+    }
+    match discover_with(fetcher, input) {
+        Err(Error::NotFound { .. }) if !input.contains("://") => {
+            fetch::discover_http(fetcher, &format!("http://{input}"))
+        }
+        result => result,
     }
 }
 
@@ -1348,14 +1427,46 @@ mod tests {
     #[test]
     fn a_catalog_without_a_cid_is_checked_again() {
         let recent = index::now();
-        assert!(due_for_check(false, Some((recent, true)), recent));
-        assert!(!due_for_check(true, Some((recent, true)), recent));
-        assert!(due_for_check(true, None, recent));
+        let refresh = REFRESH_AFTER;
+        assert!(due_for_check(false, Some((recent, true)), recent, refresh));
+        assert!(!due_for_check(true, Some((recent, true)), recent, refresh));
+        assert!(due_for_check(true, None, recent, refresh));
         assert!(due_for_check(
             true,
             Some((recent.saturating_sub(REFRESH_AFTER), true)),
-            recent
+            recent,
+            refresh
         ));
+    }
+
+    #[test]
+    fn a_short_refresh_also_shortens_the_retry() {
+        let now = 10_000;
+        assert!(!due_for_check(true, Some((now - 10, true)), now, 30));
+        assert!(due_for_check(true, Some((now - 30, true)), now, 30));
+        assert!(due_for_check(true, Some((now - 30, false)), now, 30));
+        assert!(!due_for_check(
+            true,
+            Some((now - 30, false)),
+            now,
+            REFRESH_AFTER
+        ));
+        assert!(due_for_check(
+            true,
+            Some((now - RETRY_AFTER, false)),
+            now,
+            REFRESH_AFTER
+        ));
+    }
+
+    #[test]
+    fn configured_seeds_replace_the_built_in_ones() {
+        assert_eq!(
+            seeds(Some("https://registry.test, https://acme.test")),
+            ["https://registry.test", "https://acme.test"]
+        );
+        assert!(seeds(Some("")).is_empty());
+        assert!(!seeds(None).is_empty());
     }
 
     /// Serves `page` at https://example.com/ and an empty catalog at /.well-known/ai-catalog.json.

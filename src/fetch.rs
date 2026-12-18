@@ -4,13 +4,19 @@
 
 //! An HTTP fetcher that is safe to run for strangers: it refuses private addresses and
 //! records every request so the page can show the trace.
+//!
+//! Two switches loosen it for local development, and both are off by default:
+//! `EXPLORER_ALLOW_PRIVATE=true` allows private and loopback addresses and any port,
+//! and `EXPLORER_ALLOW_HTTP=true` allows `http`. Redirects follow the same rules.
 
 use std::cell::{Cell, RefCell};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
-use ai_catalog_discover::{Fetcher, HttpFetcher, Response};
+use ai_catalog_discover::{
+    Attempt, Discovery, Error, Fetcher, HttpFetcher, Method, Response, WELL_KNOWN_PATH,
+};
 use ipnet::IpNet;
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use reqwest::redirect::Policy;
@@ -52,13 +58,34 @@ pub fn is_public(ip: IpAddr) -> bool {
     !BLOCKED_NETS.iter().any(|net| net.contains(&ip))
 }
 
+/// The development switches. Both are off unless the variable is `true`.
+#[derive(Clone, Copy, Default)]
+pub struct Allow {
+    /// `EXPLORER_ALLOW_PRIVATE`: private and loopback addresses, and any port.
+    pub private: bool,
+    /// `EXPLORER_ALLOW_HTTP`: plain `http`.
+    pub http: bool,
+}
+
+/// Read once, so every request in this process follows the same rules.
+pub static ALLOW: LazyLock<Allow> = LazyLock::new(|| Allow {
+    private: switch("EXPLORER_ALLOW_PRIVATE"),
+    http: switch("EXPLORER_ALLOW_HTTP"),
+});
+
+fn switch(name: &str) -> bool {
+    std::env::var(name).is_ok_and(|value| value.trim().eq_ignore_ascii_case("true"))
+}
+
 /// Only `https` on the default port, and no private IP literal. Host names are checked
-/// when they resolve, see [`PublicOnly`].
-fn check_url(url: &Url) -> Result<(), String> {
-    if url.scheme() != "https" {
-        return Err("only https is allowed".into());
+/// when they resolve, see [`PublicOnly`]. [`Allow`] lifts these limits.
+fn check_url(url: &Url, allow: Allow) -> Result<(), String> {
+    match url.scheme() {
+        "https" => {}
+        "http" if allow.http => {}
+        _ => return Err("only https is allowed".into()),
     }
-    if url.port().is_some() {
+    if url.port().is_some() && !allow.private {
         return Err("only the default https port is allowed".into());
     }
     let ip = match url.host() {
@@ -68,7 +95,7 @@ fn check_url(url: &Url) -> Result<(), String> {
         None => return Err("the URL has no host".into()),
     };
     match ip {
-        Some(ip) if !is_public(ip) => Err("that address is not public".into()),
+        Some(ip) if !allow.private && !is_public(ip) => Err("that address is not public".into()),
         _ => Ok(()),
     }
 }
@@ -92,33 +119,88 @@ impl Resolve for PublicOnly {
     }
 }
 
-/// The discovery fetcher with the guards on.
+/// The discovery fetcher with the guards on, as far as [`ALLOW`] keeps them.
 pub struct Guarded(HttpFetcher);
 
 impl Guarded {
     pub fn new() -> Result<Self, reqwest::Error> {
-        let client = reqwest::blocking::Client::builder()
+        let allow = *ALLOW;
+        if allow.private {
+            eprintln!("warning: EXPLORER_ALLOW_PRIVATE is on: private addresses and any port");
+        }
+        if allow.http {
+            eprintln!("warning: EXPLORER_ALLOW_HTTP is on: plain http is requested");
+        }
+        let mut builder = reqwest::blocking::Client::builder()
             .user_agent("ai-catalog-explorer")
             .timeout(Duration::from_secs(10))
-            .dns_resolver(Arc::new(PublicOnly))
-            .redirect(Policy::custom(|attempt| {
+            .redirect(Policy::custom(move |attempt| {
                 if attempt.previous().len() >= 5 {
                     attempt.error("too many redirects")
-                } else if let Err(reason) = check_url(attempt.url()) {
+                } else if let Err(reason) = check_url(attempt.url(), allow) {
                     attempt.error(reason)
                 } else {
                     attempt.follow()
                 }
-            }))
-            .build()?;
-        Ok(Self(HttpFetcher::with_client(client)))
+            }));
+        if !allow.private {
+            builder = builder.dns_resolver(Arc::new(PublicOnly));
+        }
+        Ok(Self(HttpFetcher::with_client(builder.build()?)))
     }
 }
 
 impl Fetcher for Guarded {
     fn get(&self, url: &Url) -> Result<Response, String> {
-        check_url(url)?;
+        check_url(url, *ALLOW)?;
         self.0.get(url)
+    }
+}
+
+/// Discovery of an `http://` address, which `discover_with` does not request. Used only
+/// with `EXPLORER_ALLOW_HTTP`: the address itself, then its well-known URI.
+pub fn discover_http(fetcher: &dyn Fetcher, input: &str) -> Result<Discovery, Error> {
+    let input = input.trim();
+    let start = Url::parse(input).map_err(|error| Error::InvalidInput {
+        input: input.to_string(),
+        reason: error.to_string(),
+    })?;
+    let mut attempts = Vec::new();
+    let mut candidates = vec![(start.clone(), Method::Direct)];
+    if let Ok(url) = start.join(WELL_KNOWN_PATH)
+        && url != start
+    {
+        candidates.push((url, Method::WellKnown));
+    }
+    for (url, method) in candidates {
+        match fetch_catalog(fetcher, &url, method) {
+            Ok(found) => return Ok(found),
+            Err(reason) => attempts.push(Attempt {
+                url: url.to_string(),
+                method,
+                reason,
+            }),
+        }
+    }
+    Err(Error::NotFound {
+        input: input.to_string(),
+        attempts,
+    })
+}
+
+fn fetch_catalog(fetcher: &dyn Fetcher, url: &Url, method: Method) -> Result<Discovery, String> {
+    let response = fetcher.get(url)?;
+    if !response.is_success() {
+        return Err(format!("HTTP {}", response.status));
+    }
+    match ai_catalog::parse_slice(&response.body) {
+        Ok(catalog) => Ok(Discovery {
+            url: response.url.to_string(),
+            method,
+            catalog,
+            bytes: response.body,
+        }),
+        Err(error) => Err(format!("not an AI Catalog document: {error}")),
     }
 }
 
@@ -248,8 +330,41 @@ mod tests {
             "https://[::1]/",
             "https://169.254.169.254/latest",
         ] {
-            assert!(check_url(&Url::parse(url).unwrap()).is_err(), "{url}");
+            assert!(
+                check_url(&Url::parse(url).unwrap(), Allow::default()).is_err(),
+                "{url}"
+            );
         }
-        assert!(check_url(&Url::parse("https://example.com/x").unwrap()).is_ok());
+        assert!(
+            check_url(
+                &Url::parse("https://example.com/x").unwrap(),
+                Allow::default()
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn the_switches_allow_local_addresses_and_http() {
+        let local = Url::parse("https://localhost:18443/").unwrap();
+        let plain = Url::parse("http://127.0.0.1:18889/").unwrap();
+        let private = Allow {
+            private: true,
+            http: false,
+        };
+        assert!(check_url(&local, private).is_ok());
+        assert!(check_url(&plain, private).is_err());
+        let both = Allow {
+            private: true,
+            http: true,
+        };
+        assert!(check_url(&plain, both).is_ok());
+        assert!(check_url(&Url::parse("ftp://localhost/").unwrap(), both).is_err());
+        let http_only = Allow {
+            private: false,
+            http: true,
+        };
+        assert!(check_url(&Url::parse("http://example.com/").unwrap(), http_only).is_ok());
+        assert!(check_url(&plain, http_only).is_err());
     }
 }
