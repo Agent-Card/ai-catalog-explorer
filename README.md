@@ -1,49 +1,26 @@
 # AI Catalog Explorer
 
+[![CI](https://github.com/Agent-Card/ai-catalog-explorer/actions/workflows/ci.yml/badge.svg)](https://github.com/Agent-Card/ai-catalog-explorer/actions/workflows/ci.yml)
 [![OpenSSF Scorecard](https://api.securityscorecards.dev/projects/github.com/agntcy/ai-catalog-explorer/badge)](https://securityscorecards.dev/viewer/?uri=github.com/agntcy/ai-catalog-explorer)
+[![License](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE)
 
-A small web app for the [AI Catalog](https://github.com/Agent-Card/ai-catalog) specification, built on the released [Rust SDK](https://github.com/Agent-Card/ai-catalog-rust) crates (`ai-catalog`, `-discover`, `-trust`, `-validate`).
+> **TL;DR** Enter a domain and see its [AI Catalog](https://github.com/Agent-Card/ai-catalog): how it is found, what it lists, how far it can be trusted, and its security posture.
 
-- **Explore** (`/`): enter a domain and see how its catalog is discovered (the `Link` header, the HTML `<link>`, the well-known URI), the requests made, its entries and its conformance level. When the index already has a Directory CID for that catalog and `DIRECTORY_GATEWAY_URL` is set, the document is read from Directory's DIR API. If Directory does not answer, or it has no record for that CID, the catalog is requested from its URL. Directory's scan of each listed entry is shown: the latest verdict and date per scanner, and the reasons, one per issue with a count when it repeats across tools. If Directory is off, or the scan cannot be read, the line says the scan is not available. Signatures, the publisher's `did:web` document and artifact digests are verified, so a catalog can reach **Trusted**. Hints name what stands between a catalog and the next level, such as a missing `host`, entries without a digest, or an identifier whose `urn:air` publisher is not the catalog's domain.
-- **Publish** (`/publish`): writes a catalog from a short form, checks it as you type, and gives serving configuration for common hosts (nginx, Apache, Caddy, Netlify and Cloudflare Pages, GitHub Pages).
-- **Index** (`/catalogs`): a searchable list of known catalogs with their level, how they were found and the kinds of entries they list. A catalog held in Directory also shows its scan summary: how many of its scanned entries are unsafe, and the highest severity. Anyone can add a domain. The index keeps only a summary and a link, never the catalog itself, and re-checks each catalog daily. A catalog is imported, not the sub-catalogs it links by `url`: Directory fetches those (one level down) when it scans the catalog, so its card counts them and its scan summary includes their entries. "Explore this catalog" on a sub-catalog entry opens it, with Directory's verdict on each of its entries matched by identifier, version and digest. Directory keeps only what the index lists: when a changed document is imported again, the explorer deletes the record of the previous version with `dirctl delete`, never a record it did not import.
-- **A2A Inspector**: An A2A card entry offers, under Inspect, a ready-to-copy command to test it in the [A2A Inspector](https://github.com/a2aproject/a2a-inspector). The explorer does not run the inspector.
-- **MCP Inspector**: an MCP server card with a network remote offers, under Inspect, a ready-to-copy command to test the server in the [MCP Inspector](https://github.com/modelcontextprotocol/inspector).
-- **Well-known** (`/.well-known/ai-catalog.json`): the explorer's own AI Catalog, linking every catalog it found. Every page points to it.
+A small web app for publishers and consumers of AI Catalogs, built on the released [Rust SDK](https://github.com/Agent-Card/ai-catalog-rust) crates (`ai-catalog`, `-discover`, `-trust`, `-validate`). It is one binary with its pages embedded, and it keeps an index of the catalogs it has seen.
 
-## Run
+## Quick start
 
 ```sh
-cargo run --release        # http://127.0.0.1:8080
+cargo run --release      # http://127.0.0.1:8080
 ```
 
-| Variable | Default | Purpose |
-| --- | --- | --- |
-| `BIND` | `127.0.0.1:8080` | Address to listen on. |
-| `INDEX_FILE` | `index.json` | Where the index is stored, relative to the current directory. |
-| `HOST_CATALOG_URL` | `/.well-known/ai-catalog.json` | The catalog every page points to with a `Link` header and a `<link rel="ai-catalog">` element, which agents check before the well-known URI: a path on this host or an `https` URL. By default, the explorer's own catalog. |
-| `DIRCTL_PATH` | unset | `dirctl` executable, v1.9.3 or newer. Catalogs are imported only when this is set. A bare name is resolved on `PATH`. v1.9.2 and older are refused. |
-| `DIRECTORY_GATEWAY_URL` | unset | Directory's HTTP gateway (`http_gateway.public_url`), such as `http://localhost:8889`. Discover reads a catalog the index holds from its DIR API (`/v1/agents/{cid}/export?format=ai-catalog`), with Directory's scan of each entry (`/v1/agents/{cid}`). |
-| `DIRECTORY_CLIENT_SERVER_ADDRESS` | unset | Directory's gRPC address, for `dirctl import`. Other `DIRECTORY_CLIENT_*` settings are `dirctl`'s too, including authentication. |
-| `EXTRACTOR_DIR` | unset | The OASF extractor `dirctl import` enriches with, as `dirctl init` provisions it (`~/.agntcy/oasf-sdk/extractor`). Unset, `dirctl` uses the one saved in its own config. |
-| `EXPLORER_CRAWL_SECONDS` | `3600` | Pause between two passes of the crawler. |
-| `EXPLORER_REFRESH_SECONDS` | `86400` | How old a found catalog's last check may get before the crawler checks and imports it again. A catalog that was not found is retried after an hour, or after this if it is shorter. |
-| `EXPLORER_SEEDS` | built-in list | The catalogs checked on every pass, comma or space separated, instead of the built-in seed list (`data/seeds.txt`). Catalogs added on the Index page are checked too. |
-| `EXPLORER_ALLOW_PRIVATE` | unset | For local development only. `true` allows private, loopback and link-local addresses and any port, also after DNS resolution and redirects. |
-| `EXPLORER_ALLOW_HTTP` | unset | For local development only. `true` allows plain `http`: an `http://` address is requested as given, and a bare host with no https catalog is tried over http. |
-
-The index starts from the domains in [`data/seeds.txt`](data/seeds.txt), which are compiled into the binary, plus every catalog added through the page. Delete `index.json` to start again from the seeds.
-
-## Container
+Or the container image:
 
 ```sh
-docker build -t ai-catalog-explorer .
-docker run --read-only -v ai-catalog-explorer:/data -p 8080:8080 ai-catalog-explorer
+docker run --read-only -v ai-catalog-explorer:/data -p 8080:8080 ghcr.io/agntcy/ai-catalog-explorer:main
 ```
 
-Images for `linux/amd64` and `linux/arm64` are published to `ghcr.io/agntcy/ai-catalog-explorer`: `vX.Y.Z` for a release tag, `main` and `sha-<commit>` for the default branch. The image runs as a non-root user (UID 65532), listens on `0.0.0.0:8080` and keeps the index in `/data/index.json`. Mount a volume on `/data` to keep it across restarts. The process stops on `SIGTERM`, after the requests in progress finish.
-
-The image does not include `dirctl`, so catalogs are not imported into Directory unless you mount one. With a Linux `dirctl` on your `PATH` and the extractor `dirctl init` provisioned:
+With [AGNTCY Directory](https://github.com/agntcy/dir) as the backend, give it `dirctl` and the OASF extractor that `dirctl init` provisions, and point it at your Directory:
 
 ```sh
 mkdir -p explorer-data
@@ -55,28 +32,75 @@ docker run --read-only --user "$(id -u):$(id -g)" -v "$PWD/explorer-data":/data 
   ghcr.io/agntcy/ai-catalog-explorer:main
 ```
 
-It runs as you because `dirctl init` writes the extractor readable by its owner only, so the data directory is yours too. `dirctl` keeps its state in `/data`, the image's `HOME`.
+`dirctl` must be v1.10 or newer, built for Linux. It runs as you because `dirctl init` writes the extractor readable by its owner only, and it keeps its state in `/data`.
+For a Directory on this machine, use `--network host -e BIND=127.0.0.1:8080` instead of `-p 8080:8080`, with the Directory's local addresses.
 
-For a Directory on this machine, use `--network host -e BIND=127.0.0.1:8080` instead of `-p 8080:8080`, with the Directory's local addresses. `just dev` runs the image that way next to a local Directory (see [CONTRIBUTING.md](CONTRIBUTING.md)).
+## Features
+
+| | Where | What it does |
+| --- | --- | --- |
+| **Explore** | `/` | How a domain's catalog is discovered (`Link` header, HTML `<link>`, well-known URI), the requests made, the entries and the conformance level: Minimal, Discoverable or Trusted. Hints name what stands between the catalog and the next level. |
+| **Index** | `/catalogs` | A searchable list of the catalogs the explorer knows, with their level, how they were found and the kinds of entries they list. Anyone can add one. |
+| **Publish** | `/publish` | Writes a catalog from a short form, checks it as you type, and gives serving configuration for nginx, Apache, Caddy, Netlify, Cloudflare Pages and GitHub Pages. |
+| **Inspect** | on an entry | A ready-to-copy command to test an A2A card in the [A2A Inspector](https://github.com/a2aproject/a2a-inspector), or an MCP server in the [MCP Inspector](https://github.com/modelcontextprotocol/inspector). |
+| **Security scans** | on entries and cards | With Directory: each entry's verdict per scanner and its reasons, and each catalog's summary, sub-catalogs included. |
+| **Well-known** | `/.well-known/ai-catalog.json` | The explorer's own AI Catalog: every catalog it found, linked. Every page points to it. |
+
+## Backends
+
+The explorer works on its own. A backend stores what it finds and scans it.
+
+| | Built-in (default) | AGNTCY Directory |
+| --- | --- | --- |
+| **Discovery and validation** | In process, with the SDK | The explorer still does it |
+| **Signature verification** (`did:web`) | In process | The explorer still does it, and Directory verifies record signatures |
+| **Indexing** | `index.json`: a summary and a link per catalog | Each catalog is also stored as a record, by `dirctl import` |
+| **Security scanning** | — | MCP, Agent Skills and A2A scanners, per entry, one level of sub-catalogs included |
+| **Management** | The Index page: add a catalog | Directory's UI and `dirctl`: search, sign, verify and delete records |
+| **Distribution** | The explorer's own `/.well-known/ai-catalog.json` | Directory serves the catalogs it holds (its UI, AI Catalog and DIR API) and syncs them to other Directories over OCI |
+| **Turned on by** | nothing to set | `DIRCTL_PATH` to import, `DIRECTORY_GATEWAY_URL` to read |
+
+The explorer uses Directory's public interfaces only: `dirctl import` to store a catalog, and the DIR API to read it back (`/v1/agents/{cid}/export?format=ai-catalog`) with its scans (`/v1/agents/{cid}`). It deletes only records it created. Directory v1.10 or newer serves the per-entry scans.
+
+## Configuration
+
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `BIND` | `127.0.0.1:8080` | Address to listen on. |
+| `INDEX_FILE` | `index.json` | Where the index is stored. Delete it to start again from the seeds. |
+| `HOST_CATALOG_URL` | `/.well-known/ai-catalog.json` | The catalog every page points to with a `Link` header and a `<link rel="ai-catalog">`: a path on this host or an `https` URL. |
+| `EXPLORER_SEEDS` | [`data/seeds.txt`](data/seeds.txt) | The catalogs the crawler checks on every pass, comma or space separated, besides those added on the Index page. |
+| `EXPLORER_CRAWL_SECONDS` | `3600` | Pause between two passes of the crawler. |
+| `EXPLORER_REFRESH_SECONDS` | `86400` | How old a catalog's check may get before it is checked and imported again. One not found is retried after an hour, or sooner. |
+| `DIRCTL_PATH` | unset | `dirctl` v1.9.3 or newer. Catalogs are imported into Directory only when this is set. |
+| `DIRECTORY_GATEWAY_URL` | unset | Directory's HTTP gateway, such as `http://localhost:8889`: where catalogs and their scans are read. |
+| `DIRECTORY_CLIENT_SERVER_ADDRESS` | unset | Directory's gRPC address, for `dirctl import`. Other `DIRECTORY_CLIENT_*` settings, such as authentication, are `dirctl`'s. |
+| `EXTRACTOR_DIR` | unset | The OASF extractor `dirctl import` enriches with, as `dirctl init` provisions it (`~/.agntcy/oasf-sdk/extractor`). Unset, `dirctl` uses the one saved in its own config. |
+| `EXPLORER_ALLOW_PRIVATE` | unset | Development only: `true` allows private and loopback addresses and any port. |
+| `EXPLORER_ALLOW_HTTP` | unset | Development only: `true` allows plain `http`. |
+
+The image runs as a non-root user (UID 65532), listens on `0.0.0.0:8080` and keeps the index in `/data/index.json`; mount a volume on `/data` to keep it. It does not include `dirctl`. Images for `linux/amd64` and `linux/arm64` are tagged `vX.Y.Z` for a release, `main` and `sha-<commit>` for the default branch.
+
+## Best practices for publishers
+
+What the explorer checks, as a path to **Trusted**:
+
+1. Serve the catalog at `/.well-known/ai-catalog.json` as `application/ai-catalog+json`. A `Link` header or an HTML `<link rel="ai-catalog">` on your pages helps agents find it first.
+2. Set `host`: a `displayName`, and an `identifier` that is your `did:web`.
+3. Name entries `urn:air:<your domain>:<name>:<kind>` and give each a `version`.
+4. Give every entry a `digest`: of the bytes at its `url`, or of the JCS form of its inline `data`.
+5. Sign the catalog as your `did:web` (ES256), serve `/.well-known/did.json`, and endorse your own entries with trust manifests.
+6. Link a sub-catalog by `url` and `digest`, like any other entry.
+
+The Publish page writes such a catalog, and the Explore page's hints say which step is missing.
 
 ## Safety
 
-Requests are limited to public `https` hosts on port 443. Private, loopback and link-local addresses are refused, including after DNS resolution and redirects. `EXPLORER_ALLOW_PRIVATE` and `EXPLORER_ALLOW_HTTP` lift these limits for local development: leave them off anywhere else. Concurrent requests and the number of fetches per lookup are capped, fetched content is shown as text, and the content security policy blocks inline scripts.
+Requests go only to public `https` hosts on port 443. Private, loopback and link-local addresses are refused, also after DNS resolution and redirects. Concurrent requests and fetches per lookup are capped, fetched content is shown as text, and the content security policy blocks inline scripts. The index has no per-submitter rate limit and no way to remove a catalog, so the app is not ready to be hosted publicly.
 
-The index is a small JSON file store with no per-submitter rate limit and no way to remove a catalog, so the app is not ready to be hosted publicly.
+Verification trusts DNS and TLS for the publisher's domain, and supports ES256 only, as the `did:web` signer profile requires. A catalog's own signature is checked but not counted as authorized, since the explorer has no list of approved catalog operators. Only the root catalog's entries are verified: a sub-catalog is a separate catalog.
 
-## Verification limits
+## More
 
-Trust rests on DNS and TLS for the publisher's domain. Only ES256 is supported, as the `did:web` signer profile requires. A catalog's own signature is checked but never counted as authorized, because the explorer has no list of approved catalog operators. Only the entries of the root catalog are verified: a nested catalog is a separate catalog.
-
-## Develop
-
-```sh
-cargo fmt --check
-cargo clippy --all-targets -- -D warnings
-cargo test
-```
-
-The pages and scripts in `static/` are embedded in the binary, so rebuild and hard-reload the browser to see a change.
-
-To run the explorer with Directory as its backend on localhost, see [CONTRIBUTING.md](CONTRIBUTING.md#local-stack-with-directory).
+- [CONTRIBUTING.md](CONTRIBUTING.md): checks, and a local stack with Directory (`just dev`), which runs this image.
+- [CHANGELOG.md](CHANGELOG.md): what changed.
