@@ -4,7 +4,7 @@
 
 //! The catalogs the explorer knows about, kept in memory and saved to a JSON file.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -41,8 +41,14 @@ pub struct Record {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cid: Option<String>,
     /// SHA-256 of the catalog document behind `cid`, as it was imported.
+    /// `None` with a CID means the document changed since: the crawler
+    /// imports it again.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub imported_digest: Option<String>,
+    /// Whether this explorer's import created the record behind `cid`. Only
+    /// such a record is ever deleted from Directory.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub owned: bool,
 }
 
 impl Record {
@@ -60,6 +66,7 @@ impl Record {
             checked: now(),
             cid: None,
             imported_digest: None,
+            owned: false,
         }
     }
 
@@ -75,8 +82,25 @@ impl Record {
     }
 
     fn is(&self, other: &Record) -> bool {
-        self.input.eq_ignore_ascii_case(&other.input)
+        same_input(&self.input, &other.input)
             || (self.catalog_url.is_some() && self.catalog_url == other.catalog_url)
+    }
+}
+
+/// Whether two inputs name the same catalog. A URL compares exactly: its path
+/// and query are case-sensitive, and the URL parser already lowercases its
+/// scheme and host. A bare domain ignores case.
+pub fn same_input(a: &str, b: &str) -> bool {
+    input_key(a) == input_key(b)
+}
+
+/// `input` in the form [`same_input`] compares, for a set of inputs.
+pub fn input_key(input: &str) -> String {
+    if input.contains("://") {
+        // The parser lowercases the scheme and host; the path and query keep their case.
+        url::Url::parse(input).map_or_else(|_| input.to_string(), String::from)
+    } else {
+        input.to_ascii_lowercase()
     }
 }
 
@@ -158,12 +182,32 @@ impl Index {
         self.lock().iter().map(|r| r.input.clone()).collect()
     }
 
-    /// When the input was last checked, and whether a catalog was found.
-    pub fn checked(&self, input: &str) -> Option<(u64, bool)> {
+    /// Every CID the index holds.
+    pub fn cids(&self) -> BTreeSet<String> {
+        self.lock().iter().filter_map(|r| r.cid.clone()).collect()
+    }
+
+    /// The CIDs whose records this explorer's imports created.
+    pub fn owned_cids(&self) -> BTreeSet<String> {
         self.lock()
             .iter()
-            .find(|r| r.input.eq_ignore_ascii_case(input))
-            .map(|r| (r.checked, r.status == "ok"))
+            .filter(|r| r.owned)
+            .filter_map(|r| r.cid.clone())
+            .collect()
+    }
+
+    /// Whether a record holds `cid` as one this explorer's import created.
+    pub fn owns(&self, cid: &str) -> bool {
+        self.lock()
+            .iter()
+            .any(|r| r.owned && r.cid.as_deref() == Some(cid))
+    }
+
+    pub fn record(&self, input: &str) -> Option<Record> {
+        self.lock()
+            .iter()
+            .find(|r| same_input(&r.input, input))
+            .cloned()
     }
 
     /// The CID of the catalog last imported for `input`, with the digest of that
@@ -171,15 +215,8 @@ impl Index {
     pub fn imported(&self, input: &str) -> Option<(String, Option<String>)> {
         self.lock()
             .iter()
-            .find(|r| r.input.eq_ignore_ascii_case(input))
+            .find(|r| same_input(&r.input, input))
             .and_then(|r| Some((r.cid.clone()?, r.imported_digest.clone())))
-    }
-
-    pub fn cid(&self, input: &str) -> Option<String> {
-        self.lock()
-            .iter()
-            .find(|r| r.input.eq_ignore_ascii_case(input))
-            .and_then(|r| r.cid.clone())
     }
 
     /// The Directory CID for a discover query, matched on the input or the catalog address.

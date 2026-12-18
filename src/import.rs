@@ -104,11 +104,24 @@ fn parse_release(token: &str) -> Option<(u64, u64, u64)> {
     parts.next().is_none().then_some((major, minor, patch))
 }
 
+/// A completed import.
+#[derive(Debug, PartialEq)]
+pub struct Imported {
+    pub cid: String,
+    /// `dirctl` reported `imported`: this run created the record. A `skipped`
+    /// row names a record Directory already held, possibly someone else's.
+    pub created: bool,
+}
+
 /// Writes `bytes` to `file`, imports that one catalog, and removes the file.
 ///
 /// The returned CID is the one `dirctl` wrote. The file is removed after the
 /// import finishes, whether that import returned a CID or failed.
-pub fn import_document(bin: &Path, file: Option<PathBuf>, bytes: &[u8]) -> Result<String, String> {
+pub fn import_document(
+    bin: &Path,
+    file: Option<PathBuf>,
+    bytes: &[u8],
+) -> Result<Imported, String> {
     let Some(file) = file else {
         return Err("the index has no directory for catalog documents".into());
     };
@@ -128,6 +141,30 @@ pub fn import_document(bin: &Path, file: Option<PathBuf>, bytes: &[u8]) -> Resul
         eprintln!("warning: cannot remove {}: {error}", file.display());
     }
     imported
+}
+
+/// Deletes the records of `cids` from Directory in one `dirctl delete` run.
+///
+/// `dirctl` finds Directory the way it does for an import. Directory counts a
+/// CID it does not hold as deleted. Only CID tokens are passed.
+pub fn delete_records(bin: &Path, cids: &[String]) -> Result<(), String> {
+    let cids: Vec<&String> = cids.iter().filter(|cid| is_cid(cid)).collect();
+    if cids.is_empty() {
+        return Ok(());
+    }
+    let output = Command::new(bin)
+        .arg("delete")
+        .args(&cids)
+        .output()
+        .map_err(|error| format!("cannot run {}: {error}", bin.display()))?;
+    if output.status.success() {
+        return Ok(());
+    }
+    let detail = brief(&output.stderr);
+    Err(format!(
+        "dirctl delete exited with {}: {detail}",
+        output.status
+    ))
 }
 
 fn search_path(path: Option<&OsStr>, name: &str) -> Option<PathBuf> {
@@ -209,7 +246,7 @@ struct ImportRow {
 /// that record on stdout. An imported record and a skipped record both carry
 /// the catalog's CID, so an existing record does not need `--force`. No CID
 /// means the import failed.
-fn run(bin: &Path, catalog: &Path) -> Result<String, String> {
+fn run(bin: &Path, catalog: &Path) -> Result<Imported, String> {
     let config = catalog.with_extension("import.yaml");
     std::fs::write(&config, import_config())
         .map_err(|error| format!("cannot write {}: {error}", config.display()))?;
@@ -237,7 +274,7 @@ fn run(bin: &Path, catalog: &Path) -> Result<String, String> {
 /// `dirctl` writes one JSON object per record. Success is exactly one row
 /// whose status is `imported` or `skipped` and whose `cid` is one token. An
 /// empty stream, a failed row, or more than one row is a failed import.
-fn cid_from_output(body: &str) -> Result<String, String> {
+fn cid_from_output(body: &str) -> Result<Imported, String> {
     // One catalog is one short row. A larger stream is not that result.
     const MAX_RESULT_BYTES: usize = 64 * 1024;
     if body.len() > MAX_RESULT_BYTES {
@@ -266,7 +303,10 @@ fn cid_from_output(body: &str) -> Result<String, String> {
         && let Some(cid) = row.cid.as_deref()
         && is_cid(cid)
     {
-        return Ok(cid.to_string());
+        return Ok(Imported {
+            cid: cid.to_string(),
+            created: row.status == "imported",
+        });
     }
     let detail = brief(row.error.as_bytes());
     if detail.is_empty() {
@@ -504,7 +544,9 @@ mod tests {
         );
         let file = dir.join("catalogs").join("example.com.json");
 
-        let cid = import_document(&bin, Some(file.clone()), b"{\"specVersion\":\"1.0\"}").unwrap();
+        let cid = import_document(&bin, Some(file.clone()), b"{\"specVersion\":\"1.0\"}")
+            .unwrap()
+            .cid;
 
         assert_eq!(cid, "bafyimported");
         assert!(!file.exists());
@@ -560,7 +602,9 @@ mod tests {
         );
         let file = dir.join("catalogs").join("example.com.json");
 
-        let cid = import_document(&bin, Some(file.clone()), b"{\"specVersion\":\"1.0\"}").unwrap();
+        let cid = import_document(&bin, Some(file.clone()), b"{\"specVersion\":\"1.0\"}")
+            .unwrap()
+            .cid;
 
         assert_eq!(cid, "bafyimported");
         assert!(!file.exists());
@@ -568,18 +612,62 @@ mod tests {
     }
 
     #[test]
+    fn records_are_deleted_by_cid_in_one_run() {
+        let dir = scratch();
+        let args = dir.join("args");
+        let bin = script(
+            &dir,
+            "dirctl",
+            &format!("#!/bin/sh\nprintf '%s\\n' \"$*\" > '{}'\n", args.display()),
+        );
+
+        delete_records(
+            &bin,
+            &["bafyone".into(), "--force bad".into(), "bafytwo".into()],
+        )
+        .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(&args).unwrap(),
+            "delete bafyone bafytwo\n"
+        );
+
+        let failing = script(
+            &dir,
+            "failing",
+            "#!/bin/sh\necho 'unavailable' >&2\nexit 1\n",
+        );
+        let error = delete_records(&failing, &["bafyone".into()]).unwrap_err();
+        assert!(error.contains("unavailable"), "{error}");
+        assert!(delete_records(Path::new("/no/such/dirctl"), &[]).is_ok());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn one_jsonl_row_supplies_the_cid() {
-        let cid = cid_from_output(
+        let imported = cid_from_output(
             "{\"index\":0,\"cid\":\"bafyimported\",\"importStatus\":\"imported\"}\n",
         )
         .unwrap();
-        assert_eq!(cid, "bafyimported");
+        assert_eq!(
+            imported,
+            Imported {
+                cid: "bafyimported".into(),
+                created: true
+            }
+        );
 
         let skipped = cid_from_output(
             "  {\"index\":0,\"cid\":\"bafyskipped\",\"importStatus\":\"skipped\"}  \n",
         )
         .unwrap();
-        assert_eq!(skipped, "bafyskipped");
+        // An existing record found by the importer is not this explorer's.
+        assert_eq!(
+            skipped,
+            Imported {
+                cid: "bafyskipped".into(),
+                created: false
+            }
+        );
 
         let missing = cid_from_output("").unwrap_err();
         assert!(missing.contains("no CID"), "{missing}");

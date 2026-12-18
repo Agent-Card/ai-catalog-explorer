@@ -8,6 +8,8 @@ mod import;
 mod index;
 mod inspect;
 
+use std::collections::BTreeSet;
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -615,15 +617,16 @@ async fn submit_catalog(
         tokio::task::spawn_blocking(move || {
             let (report, document) = run(&app.fetcher, &input);
             let mut record = record_from(&report, &input);
-            // Adding a catalog again keeps its Directory copy while the
-            // document is the one imported earlier. A changed document drops
-            // the CID, so the crawler imports it again on its next pass.
-            if let Some((cid, digest)) =
-                index::unchanged_import(app.index.imported(&input), document.as_deref())
-            {
-                record.cid = Some(cid);
-                record.imported_digest = Some(digest);
+            // Adding a catalog again keeps its Directory copy. A changed
+            // document keeps the CID without a digest: the crawler imports it
+            // again on its next pass, and only then deletes the old copy.
+            let previous = app.index.imported(&input);
+            if let Some((cid, _)) = &previous {
+                record.owned = app.index.owns(cid);
+                record.cid = Some(cid.clone());
             }
+            record.imported_digest =
+                index::unchanged_import(previous, document.as_deref()).map(|(_, digest)| digest);
             if !report.found {
                 return Ok(Submitted {
                     added: false,
@@ -654,6 +657,9 @@ async fn submit_catalog(
 /// removed after the import. The CID from that import is stored on the index
 /// record. An import that returns no CID is logged and skipped. v1.9.2 and
 /// older are logged and left unused.
+///
+/// At the end of each pass Directory loses the records the index no longer
+/// holds, see [`retire`].
 fn crawl(app: &App) {
     let dirctl = match import::locate() {
         Ok(bin) => bin,
@@ -663,48 +669,33 @@ fn crawl(app: &App) {
         }
     };
     let cadence = Cadence::from_env();
+    let import_on = dirctl.is_some();
+    // The CIDs of records this explorer created, as the index held them at the
+    // end of the last pass, with any it could not delete then.
+    let mut known = app.index.owned_cids();
     loop {
         let mut inputs = seeds(std::env::var("EXPLORER_SEEDS").ok().as_deref());
         for known in app.index.inputs() {
-            if !inputs.iter().any(|i| i.eq_ignore_ascii_case(&known)) {
+            if !inputs.iter().any(|i| index::same_input(i, &known)) {
                 inputs.push(known);
             }
         }
         for input in inputs {
-            // A catalog with no CID has not been imported yet, when import is on.
-            // Check it again even when its summary is still inside the refresh
-            // window. With import off, the usual refresh window applies.
-            let imported = dirctl.is_none() || app.index.cid(&input).is_some();
-            if due_for_check(
-                imported,
-                app.index.checked(&input),
-                index::now(),
+            if node_due(
+                app.index.record(&input).as_ref(),
+                import_on,
                 cadence.refresh,
             ) {
-                let (mut report, mut document) = run(&app.fetcher, &input);
-                if !report.found {
-                    std::thread::sleep(Duration::from_secs(2));
-                    (report, document) = run(&app.fetcher, &input);
-                }
-                let mut record = record_from(&report, &input);
-                // Keep a CID from an earlier import, and the digest of that
-                // document, when this pass does not produce a new one.
-                if let Some((cid, digest)) = app.index.imported(&input) {
-                    record.cid = Some(cid);
-                    record.imported_digest = digest;
-                }
-                if let (Some(bin), Some(bytes)) = (&dirctl, document) {
-                    match import::import_document(bin, app.index.catalog_file(&input), &bytes) {
-                        Ok(cid) => {
-                            record.cid = Some(cid);
-                            record.imported_digest = Some(index::document_digest(&bytes));
-                        }
-                        Err(error) => eprintln!("warning: skipping import of {input}: {error}"),
-                    }
-                }
-                app.index.upsert(record);
+                app.index
+                    .upsert(check_catalog(app, dirctl.as_deref(), &known, &input));
             }
         }
+        known = retire(
+            dirctl.as_deref(),
+            &known,
+            &app.index.cids(),
+            app.index.owned_cids(),
+        );
         std::thread::sleep(cadence.pause);
     }
 }
@@ -749,6 +740,93 @@ fn setting<T: std::str::FromStr + std::fmt::Display + Copy>(name: &str, default:
         eprintln!("warning: {name} is not a whole number, using {default}");
         default
     })
+}
+
+/// Fetches and imports one catalog, and returns its record. `known` are CIDs
+/// of records this explorer created in an earlier pass.
+fn check_catalog(
+    app: &App,
+    dirctl: Option<&Path>,
+    known: &BTreeSet<String>,
+    input: &str,
+) -> Record {
+    let (mut report, mut document) = run(&app.fetcher, input);
+    if !report.found {
+        std::thread::sleep(Duration::from_secs(2));
+        (report, document) = run(&app.fetcher, input);
+    }
+    let mut record = record_from(&report, input);
+    // Keep a CID from an earlier import, the digest of that document and
+    // whether this explorer created it, when this pass does not produce a new one.
+    if let Some(previous) = app.index.record(input) {
+        record.cid = previous.cid;
+        record.imported_digest = previous.imported_digest;
+        record.owned = previous.owned;
+    }
+    if let (Some(bin), Some(bytes)) = (dirctl, document) {
+        match import::import_document(bin, app.index.catalog_file(input), &bytes) {
+            Ok(imported) => {
+                // The importer finds a record this explorer created before
+                // again as `skipped`: it stays this explorer's.
+                record.owned = imported.created
+                    || known.contains(&imported.cid)
+                    || app.index.owns(&imported.cid);
+                record.cid = Some(imported.cid);
+                record.imported_digest = Some(index::document_digest(&bytes));
+            }
+            Err(error) => eprintln!("warning: skipping import of {input}: {error}"),
+        }
+    }
+    record
+}
+
+/// Whether one catalog should be checked again. `None` was never checked. A
+/// CID without a digest holds a document that changed since: it is imported again.
+fn node_due(record: Option<&Record>, import_on: bool, refresh: u64) -> bool {
+    let Some(r) = record else {
+        return true;
+    };
+    due_for_check(
+        !import_on || (r.cid.is_some() && r.imported_digest.is_some()),
+        Some((r.checked, r.status == "ok")),
+        index::now(),
+        refresh,
+    )
+}
+
+/// Deletes the Directory records of the CIDs in `known` that the index no
+/// longer holds, and returns the CIDs to know on the next pass: those of
+/// `owned`, and those that could not be deleted, to try again.
+///
+/// `known` holds only CIDs of records this explorer's imports created, such
+/// as one replaced by a new import of a changed document. A CID any catalog
+/// still holds stays. A failed delete is logged.
+fn retire(
+    dirctl: Option<&Path>,
+    known: &BTreeSet<String>,
+    held: &BTreeSet<String>,
+    owned: BTreeSet<String>,
+) -> BTreeSet<String> {
+    let gone = retired(known, held);
+    let Some(bin) = dirctl.filter(|_| !gone.is_empty()) else {
+        return owned;
+    };
+    match import::delete_records(bin, &gone) {
+        Ok(()) => {
+            println!("Deleted from Directory: {}", gone.join(" "));
+            owned
+        }
+        Err(error) => {
+            eprintln!("warning: cannot delete {}: {error}", gone.join(" "));
+            owned.into_iter().chain(gone).collect()
+        }
+    }
+}
+
+/// The CIDs the index held and no longer holds. Directory records the index
+/// never held are not among them.
+fn retired(known: &BTreeSet<String>, held: &BTreeSet<String>) -> Vec<String> {
+    known.difference(held).cloned().collect()
 }
 
 /// Whether this input should be fetched and imported.
@@ -1561,6 +1639,18 @@ mod tests {
         );
         assert!(seeds(Some("")).is_empty());
         assert!(!seeds(None).is_empty());
+    }
+
+    #[test]
+    fn deleted_cids_are_the_superseded_and_never_foreign() {
+        // a.example was imported again as bafya2; x.example still holds bafyshared.
+        let known: BTreeSet<String> = ["bafya1", "bafyshared"].map(String::from).into();
+        let held: BTreeSet<String> = ["bafya2", "bafyshared"].map(String::from).into();
+        assert_eq!(retired(&known, &held), ["bafya1"]);
+        // A record the explorer never stored is not in what it knew, so it is never deleted.
+        assert!(!retired(&known, &held).contains(&"bafyforeign".to_string()));
+        // The same documents again delete nothing.
+        assert!(retired(&held, &held).is_empty());
     }
 
     /// Serves `page` at https://example.com/ and an empty catalog at /.well-known/ai-catalog.json.
