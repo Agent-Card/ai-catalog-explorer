@@ -64,8 +64,11 @@ COPY --from=build /out/ai-catalog-explorer /usr/local/bin/ai-catalog-explorer
 # The index is written here. Mount a volume on /data to keep it across restarts.
 COPY --from=build --chown=65532:65532 /data /data
 
+# dirctl keeps its own state under $HOME. With --read-only, /data is the only
+# place it can write.
 ENV BIND=0.0.0.0:8080 \
-    INDEX_FILE=/data/index.json
+    INDEX_FILE=/data/index.json \
+    HOME=/data
 
 WORKDIR /data
 USER 65532:65532

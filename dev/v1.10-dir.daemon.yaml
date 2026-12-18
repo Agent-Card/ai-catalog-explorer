@@ -1,0 +1,134 @@
+# Copyright AI-Catalog Contributors (https://github.com/Agent-Card/ai-catalog-explorer)
+# Copyright AGNTCY Contributors (https://github.com/agntcy)
+# SPDX-License-Identifier: Apache-2.0
+#
+# The Directory of the dev stack: `dirctl daemon start` (v1.10) with this file,
+# as dev/compose.yaml runs it. It is dirctl's default configuration with the dev
+# ports, the dev OASF server, and scans every 30 s. Paths are relative to the
+# data directory (/data in the container).
+#
+#   gRPC 127.0.0.1:38888   HTTP (UI, AI Catalog, DIR API) 127.0.0.1:38889
+#   metrics 127.0.0.1:38890   embedded OCI registry 127.0.0.1:38555   libp2p 127.0.0.1:38999
+
+server:
+  listen_address: "127.0.0.1:38888"
+  metrics:
+    address: "127.0.0.1:38890"
+  store:
+    provider: "oci"
+    oci:
+      local_dir: "store"
+      registry_address: "127.0.0.1:38555"
+      repository_name: "dir"
+      auth_config:
+        insecure: true
+  routing:
+    listen_address: "/ip4/127.0.0.1/tcp/38999"
+    key_path: "node.key"
+    datastore_dir: "routing"
+    republish_interval: "22h"
+    gossipsub:
+      enabled: true
+    autosync:
+      enabled: false
+    relay_service: false
+    force_reachability_private: false
+    force_reachability_public: false
+  database:
+    type: "sqlite"
+    sqlite:
+      path: "dir.db"
+  publication:
+    scheduler_interval: 5m
+    worker_count: 1
+    worker_timeout: 30m
+  http_gateway:
+    enabled: true
+    listen_address: "127.0.0.1:38889"
+    public_url: "http://localhost:38889"
+  ingest:
+    https_only: false
+  policy:
+    dir: policies
+    operations:
+      # Records are validated against the dev OASF server (dev/compose.yaml).
+      - provider: oasf
+        op: ["push", "autosync", "index"]
+        name: schema
+        schema_url: "http://127.0.0.1:38081"
+    evaluations: []
+    refresh_interval: 30s
+
+reconciler:
+  regsync:
+    enabled: true
+    interval: 1m
+  metrics:
+    enabled: true
+    interval: 1m
+  indexer:
+    enabled: true
+    interval: 1m
+    orphan_sweep:
+      enabled: true
+      interval: 1h
+    https_only: false
+  signature:
+    enabled: true
+    interval: 1m
+    ttl: 168h
+    record_timeout: 30s
+  identity:
+    enabled: true
+    interval: 1m
+    record_timeout: 1m
+  # Scans every catalog the explorer imports, and the sub-catalogs it links. The two
+  # allow_* settings stay off unless ALLOW_LOCAL=true (dev/compose.yaml sets them).
+  scan:
+    enabled: true
+    interval: 30s
+    ttl: 168h
+    process_timeout: 2m
+    mcp_cli_path: "mcp-scanner"
+    skill_cli_path: "skill-scanner"
+    a2a_cli_path: "a2a-scanner"
+    disable_endpoint_scan: false
+    allow_private_endpoints: false
+    allow_insecure_transport: false
+  policy_evaluation:
+    enabled: false
+    interval: 1m
+    record_timeout: 30s
+    batch_size: 500
+  sync:
+    enabled: false
+    interval: 24h
+    limit: 100
+    dry_run: true
+  record_events:
+    enabled: true
+    window: 2s
+    reconnect_delay: 5s
+  prune:
+    enabled: false
+    interval: 30m
+    record_timeout: 30s
+    limit: 100
+    dry_run: true
+  publish:
+    enabled: false
+    interval: 24h
+    limit: 100
+    dry_run: true
+  local_registry:
+    registry_address: "127.0.0.1:38555"
+    repository_name: "dir"
+    auth_config:
+      insecure: true
+  database:
+    type: "sqlite"
+    sqlite:
+      path: "dir.db"
+
+runtime:
+  enabled: false

@@ -3,3 +3,5 @@ index.json
 index.*.json
 .DS_Store
 /.bin/
+/dev/.state/
+/dev/.env
