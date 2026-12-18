@@ -111,6 +111,8 @@ function card(record) {
   add(pills, "span", (LEVELS.find(([key]) => key === record.rating) || [0, record.rating])[1], "pill " + record.rating);
   if (record.method) add(pills, "span", METHODS[record.method] || record.method, "pill none");
   if (record.status === "ok") add(pills, "span", record.items.length + (record.items.length === 1 ? " entry" : " entries"), "pill none");
+  if (record.sub_catalogs) add(pills, "span", record.sub_catalogs + (record.sub_catalogs === 1 ? " sub-catalog" : " sub-catalogs"), "pill none");
+  if (record.scan) scanPill(pills, record.scan, record.sub_catalogs);
   add(pills, "span", "checked " + ago(record.checked), "pill none");
   if (record.reason) add(li, "div", record.reason, "reason-line");
   const list = add(li, "ul", undefined, "list compact entries");
@@ -122,6 +124,25 @@ function card(record) {
   }
   if (record.items.length > SHOWN_ITEMS) add(li, "div", "and " + (record.items.length - SHOWN_ITEMS) + " more", "meta more");
   return li;
+}
+
+// Directory's scan of the entries, rolled up the way the level rolls up the
+// signatures, with the entries of the sub-catalogs this one links.
+function scanPill(parent, scan, subCatalogs) {
+  const severity = scan.severity && scan.severity !== "none" ? " · " + scan.severity : "";
+  let text = "Scan: no verdict";
+  let tone = "none";
+  if (scan.unsafe_entries > 0) {
+    text = "Scan: " + scan.unsafe_entries + " of " + scan.scanned + " unsafe" + severity;
+    tone = "bad";
+  } else if (scan.scanned > 0) {
+    text = "Scan: " + scan.scanned + " safe";
+    tone = "ok";
+  }
+  const pill = add(parent, "span", text, "pill " + tone);
+  pill.title = scan.scanned + " entries scanned by Directory" + (subCatalogs ? ", in this catalog and its sub-catalogs" : "") + (scan.failed ? ", " + scan.failed + " could not be scanned" : "");
+  const unscanned = scan.unscanned || 0;
+  if (unscanned > 0) add(parent, "span", unscanned + " not scanned", "pill none").title = "Directory has no verdict for these entries: not scanned yet, or nothing to scan, such as a local MCP server with no endpoint.";
 }
 
 let run = 0;

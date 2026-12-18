@@ -185,6 +185,21 @@ struct Report {
     raw: Option<String>,
     raw_truncated: bool,
     trace: Vec<Hop>,
+    /// What the index adds for a catalog it holds.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    summary: Option<Summary>,
+}
+
+/// A catalog the index holds: the sub-catalogs it links, and Directory's scan
+/// of its entries and theirs, rolled up as on the catalogs page.
+#[derive(Serialize)]
+struct Summary {
+    /// How many sub-catalogs this catalog links. Directory scans their entries with it.
+    sub_catalogs: usize,
+    /// The artifact entries of this catalog.
+    artifacts: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    scan: Option<directory::CatalogScan>,
 }
 
 #[derive(Serialize)]
@@ -531,7 +546,12 @@ async fn from_directory(app: Arc<App>, input: String, stored: index::StoredCatal
             directory::Scans::default(),
         ),
     };
-    match pulled {
+    let summary = Summary {
+        sub_catalogs: index::sub_catalogs(&stored.items),
+        artifacts: index::artifacts(&stored.items),
+        scan: directory::catalog_scan(&scans, &stored.items),
+    };
+    let mut report = match pulled {
         Ok(bytes) => {
             directory_found(
                 Arc::clone(&app),
@@ -559,7 +579,11 @@ async fn from_directory(app: Arc<App>, input: String, stored: index::StoredCatal
             )
             .await
         }
+    };
+    if report.found {
+        report.summary = Some(summary);
     }
+    report
 }
 
 /// Requests the catalog from its URL after Directory could not supply it.
@@ -644,11 +668,32 @@ fn catalog_base(url: Option<&str>) -> Option<String> {
     }
 }
 
+/// The index, with each catalog's scan when Directory holds it: its entries'
+/// verdicts, and those of the entries of the sub-catalogs it links.
 async fn search_index(
     State(app): State<Arc<App>>,
     Query(query): Query<IndexQuery>,
 ) -> Json<index::Answer> {
-    Json(app.index.query(&query))
+    let mut answer = app.index.query(&query);
+    if let Some(dir) = &app.directory {
+        let mut pulls = tokio::task::JoinSet::new();
+        let slots = Arc::new(Semaphore::new(MAX_SCAN_PULLS));
+        for (position, cid, items) in answer.stored() {
+            let dir = dir.clone();
+            let slots = Arc::clone(&slots);
+            pulls.spawn(async move {
+                let _slot = slots.acquire_owned().await;
+                let scans = dir.scans(&cid).await;
+                (position, directory::catalog_scan(&scans, &items))
+            });
+        }
+        while let Some(pulled) = pulls.join_next().await {
+            if let Ok((position, scan)) = pulled {
+                answer.set_scan(position, scan);
+            }
+        }
+    }
+    Json(answer)
 }
 
 #[derive(Serialize)]
@@ -1114,6 +1159,7 @@ fn empty(input: String, trace: Vec<Hop>) -> Report {
         raw: None,
         raw_truncated: false,
         trace,
+        summary: None,
     }
 }
 

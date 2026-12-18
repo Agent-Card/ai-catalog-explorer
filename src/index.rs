@@ -132,12 +132,43 @@ pub struct Hit {
     #[serde(flatten)]
     record: Record,
     rating: String,
+    /// How many sub-catalogs this catalog links. Directory scans their entries with it.
+    sub_catalogs: usize,
+    /// The artifact entries of this catalog.
+    artifacts: usize,
+    /// The CID Directory holds for this catalog, and all its entries.
+    #[serde(skip)]
+    stored: Option<(String, Vec<Item>)>,
+    /// Directory's scan of the catalog's entries and of its sub-catalogs'
+    /// entries, when Directory holds them.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    scan: Option<crate::directory::CatalogScan>,
 }
 
 #[derive(Serialize)]
 pub struct Answer {
     stats: Stats,
     records: Vec<Hit>,
+}
+
+impl Answer {
+    /// The position of each listed catalog Directory holds, with its CID and entries.
+    pub fn stored(&self) -> Vec<(usize, String, Vec<Item>)> {
+        self.records
+            .iter()
+            .enumerate()
+            .filter_map(|(position, hit)| {
+                let (cid, items) = hit.stored.clone()?;
+                Some((position, cid, items))
+            })
+            .collect()
+    }
+
+    pub fn set_scan(&mut self, position: usize, scan: Option<crate::directory::CatalogScan>) {
+        if let Some(hit) = self.records.get_mut(position) {
+            hit.scan = scan;
+        }
+    }
 }
 
 pub struct Index {
@@ -149,6 +180,8 @@ pub struct Index {
 pub struct StoredCatalog {
     pub cid: String,
     pub catalog_url: Option<String>,
+    /// The catalog's entries, as the index keeps them.
+    pub items: Vec<Item>,
 }
 
 pub fn now() -> u64 {
@@ -239,6 +272,7 @@ impl Index {
             Some(StoredCatalog {
                 cid,
                 catalog_url: r.catalog_url.clone(),
+                items: r.items.clone(),
             })
         })
     }
@@ -344,6 +378,10 @@ impl Index {
                 hits.push(Hit {
                     record: Record { items, ..r.clone() },
                     rating: rating.to_string(),
+                    sub_catalogs: sub_catalogs(&r.items),
+                    artifacts: artifacts(&r.items),
+                    stored: r.cid.clone().map(|cid| (cid, r.items.clone())),
+                    scan: None,
                 });
             }
         }
@@ -392,6 +430,24 @@ fn rank(rating: &str) -> u8 {
 
 /// The type of an entry that is a sub-catalog.
 pub const CATALOG_TYPE: &str = "application/ai-catalog+json";
+
+/// The artifact entries of a catalog, each counted once: a sub-catalog is not an artifact.
+pub fn artifacts(items: &[Item]) -> usize {
+    items
+        .iter()
+        .filter(|i| i.entry_type != CATALOG_TYPE)
+        .map(|i| i.identifier.as_str())
+        .collect::<BTreeSet<_>>()
+        .len()
+}
+
+/// The sub-catalogs a catalog links.
+pub fn sub_catalogs(items: &[Item]) -> usize {
+    items
+        .iter()
+        .filter(|i| i.entry_type == CATALOG_TYPE)
+        .count()
+}
 
 fn stats(records: &[Record]) -> Stats {
     let mut levels = BTreeMap::new();
@@ -614,6 +670,24 @@ mod tests {
 
         index.upsert(Record::new("plain.example"));
         assert!(index.stored("plain.example").is_none());
+    }
+
+    #[test]
+    fn a_catalog_counts_its_artifacts_and_the_sub_catalogs_it_links() {
+        let item = |identifier: &str, entry_type: &str| Item {
+            identifier: identifier.into(),
+            name: None,
+            entry_type: entry_type.into(),
+            endorsed: false,
+        };
+        let items = vec![
+            item("urn:a:mcp", "application/mcp-server-card+json"),
+            item("urn:a:mcp", "application/mcp-server-card+json"),
+            item("urn:a:skill", "application/agent-skills+md"),
+            item("urn:a:tools", CATALOG_TYPE),
+        ];
+        assert_eq!(artifacts(&items), 2);
+        assert_eq!(sub_catalogs(&items), 1);
     }
 
     #[test]
