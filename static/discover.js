@@ -184,7 +184,8 @@ function addActions(li, entry, base, inlineText) {
     link.href = "/discover?domain=" + encodeURIComponent(address);
     return;
   }
-  if (!entry.inspection && !address) return;
+  const scanned = entry.scan && Array.isArray(entry.scan.scanners) && entry.scan.scanners.length;
+  if (!entry.inspection && !address && !scanned) return;
   const tools = add(li, "div", undefined, "tools action");
   const button = tool(tools, "Inspect");
   const panel = add(li, "div", undefined, "panel");
@@ -196,9 +197,10 @@ function addActions(li, entry, base, inlineText) {
     loaded = true;
     panel.textContent = "Loading…";
     try {
-      const inspection = entry.inspection || (await getJson(inspectPath(entry, address)));
+      const inspection = entry.inspection || (address ? await getJson(inspectPath(entry, address)) : null);
       panel.replaceChildren();
-      renderInspection(panel, inspection, inlineText, isA2aCard(entry) ? address : null);
+      showScanDetails(panel, entry.scan);
+      if (inspection) renderInspection(panel, inspection, inlineText, isA2aCard(entry) ? address : null);
     } catch (error) {
       panel.replaceChildren();
       add(panel, "div", String(error.message || error), "status-bad");
@@ -275,6 +277,26 @@ function showScan(li, scan) {
   const cell = add(row, "span", undefined, "scan-value " + scanTone(scan));
   scanIcon(cell, scanMark(scan));
   add(cell, "span", scanValue(scan));
+}
+
+// Directory's latest scan of an entry, in its Inspect panel: one line per
+// scanner, then the reasons, highest severity first.
+function showScanDetails(panel, scan) {
+  if (!scan || !Array.isArray(scan.scanners) || !scan.scanners.length) return;
+  const when = scan.scanned_at && !Number.isNaN(Date.parse(scan.scanned_at)) ? " · " + new Date(scan.scanned_at).toLocaleDateString() : "";
+  add(panel, "div", "Security scan" + when, "panel-title");
+  const list = add(panel, "ul", undefined, "list compact");
+  for (const s of scan.scanners) {
+    const n = Number.isInteger(s.findings) ? s.findings : 0;
+    add(list, "li", [s.name, s.status, (s.severity === "none" ? "no" : s.severity) + " severity", n + (n === 1 ? " finding" : " findings")].join(" · "));
+  }
+  for (const f of scan.details || []) {
+    // The endpoint tag repeats the entry's own address, so it is left out.
+    const message = String(f.message).replace(/^\[[^\]]*:\/\/[^\]]*\]\s*/, "");
+    const row = add(list, "li");
+    add(row, "span", f.severity, "item-title");
+    add(row, "span", (f.scanner ? f.scanner + ": " : "") + message + (f.count > 1 ? " ×" + f.count : ""), "meta");
+  }
 }
 
 function scanTone(scan) {

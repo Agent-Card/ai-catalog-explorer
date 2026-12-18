@@ -205,22 +205,29 @@ fn fetch_catalog(fetcher: &dyn Fetcher, url: &Url, method: Method) -> Result<Dis
 }
 
 /// What verification may fetch: DID documents and artifacts, a few per catalog.
+///
+/// Each URL is requested once per catalog: every signature by one signer names
+/// the same DID document, so a catalog whose entries its publisher endorses
+/// would otherwise spend its budget on that one document.
 pub struct Evidence<'a> {
     inner: &'a dyn Fetcher,
     left: Cell<usize>,
+    fetched: RefCell<Vec<(String, Answer)>>,
 }
+
+/// What one request gave: the body, or why there is none.
+type Answer = Result<Vec<u8>, String>;
 
 impl<'a> Evidence<'a> {
     pub fn new(inner: &'a dyn Fetcher, budget: usize) -> Self {
         Self {
             inner,
             left: Cell::new(budget),
+            fetched: RefCell::new(Vec::new()),
         }
     }
-}
 
-impl ai_catalog_validate::Fetch for Evidence<'_> {
-    fn get(&self, url: &str) -> Result<Vec<u8>, String> {
+    fn request(&self, url: &str) -> Answer {
         let left = self.left.get();
         if left == 0 {
             return Err("too many requests for one catalog".into());
@@ -233,6 +240,19 @@ impl ai_catalog_validate::Fetch for Evidence<'_> {
         } else {
             Err(format!("HTTP {}", response.status))
         }
+    }
+}
+
+impl ai_catalog_validate::Fetch for Evidence<'_> {
+    fn get(&self, url: &str) -> Result<Vec<u8>, String> {
+        if let Some((_, answer)) = self.fetched.borrow().iter().find(|(u, _)| u == url) {
+            return answer.clone();
+        }
+        let answer = self.request(url);
+        self.fetched
+            .borrow_mut()
+            .push((url.to_string(), answer.clone()));
+        answer
     }
 }
 
@@ -300,6 +320,42 @@ impl Fetcher for Tracing<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ai_catalog_validate::Fetch as _;
+
+    /// Serves an empty body for any URL and counts the requests.
+    struct Counting(Cell<usize>);
+
+    impl Fetcher for Counting {
+        fn get(&self, url: &Url) -> Result<Response, String> {
+            self.0.set(self.0.get() + 1);
+            Ok(Response {
+                url: url.clone(),
+                status: 200,
+                content_type: None,
+                link_headers: Vec::new(),
+                body: b"{}".to_vec(),
+            })
+        }
+    }
+
+    #[test]
+    fn evidence_requests_a_url_once_per_catalog() {
+        let inner = Counting(Cell::new(0));
+        let evidence = Evidence::new(&inner, 2);
+        let did = "https://acme.example/.well-known/did.json";
+        for _ in 0..8 {
+            assert!(
+                evidence.get(did).is_ok(),
+                "the same DID document, from memory"
+            );
+        }
+        assert!(evidence.get("https://acme.example/a.json").is_ok());
+        assert_eq!(inner.0.get(), 2);
+        assert_eq!(
+            evidence.get("https://acme.example/b.json"),
+            Err("too many requests for one catalog".to_string())
+        );
+    }
 
     #[test]
     fn private_addresses_are_refused() {

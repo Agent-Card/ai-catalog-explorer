@@ -64,7 +64,8 @@ services:
     environment:
       BIND: 127.0.0.1:38080
       DIRCTL_PATH: /opt/bin/dirctl
-      DIRECTORY_CLIENT_SERVER_ADDRESS: 127.0.0.1:38888
+      DIRECTORY_GATEWAY_URL: http://127.0.0.1:38889 # what the explorer reads
+      DIRECTORY_CLIENT_SERVER_ADDRESS: 127.0.0.1:38888 # where dirctl import writes
       EXPLORER_SEEDS: ${EXPLORER_SEEDS:?see dev/.env.example}
       # ALLOW_LOCAL=true: catalogs on localhost and over plain http too.
       EXPLORER_ALLOW_PRIVATE: ${ALLOW_LOCAL:?see dev/.env.example}
