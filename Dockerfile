@@ -1,4 +1,5 @@
 # syntax=docker/dockerfile:1
+# Copyright AI-Catalog Contributors (https://github.com/Agent-Card/ai-catalog-explorer)
 # Copyright AGNTCY Contributors (https://github.com/agntcy)
 # SPDX-License-Identifier: Apache-2.0
 
